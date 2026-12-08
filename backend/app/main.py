@@ -1,8 +1,14 @@
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import FRONTEND_ORIGIN
-from app.errors import ApiError, api_error_handler
+from app.errors import (
+    ApiError,
+    api_error_handler,
+    validation_error_handler,
+)
+from app.routes import health, search
 
 app = FastAPI(title="GeoGuard API")
 
@@ -14,8 +20,7 @@ app.add_middleware(
 )
 
 app.add_exception_handler(ApiError, api_error_handler)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
 
-
-@app.get("/api/health")
-def health():
-    return {"status": "ok"}
+app.include_router(health.router)
+app.include_router(search.router)
