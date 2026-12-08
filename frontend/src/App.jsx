@@ -15,6 +15,12 @@ import "./App.css";
 // GEOGUARD CONFIGURATION
 // ==========================================
 
+// Address of the GeoGuard backend. Override it with VITE_API_URL in
+// frontend/.env (see frontend/.env.example).
+const API_URL = (
+  import.meta.env.VITE_API_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
+
 const DEFAULT_CENTER = [23.8103, 90.4125];
 
 const MAP_LAYERS = {
@@ -259,25 +265,26 @@ function GeoMap({
 
     try {
       const response = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(search)}`
+        `${API_URL}/api/search?limit=1&q=${encodeURIComponent(search.trim())}`
       );
 
+      // The backend always answers errors as { "error": "message" }.
+      const data = await response.json().catch(() => ({}));
+
       if (!response.ok) {
-        throw new Error("Location search failed");
+        alert(data.error || "Unable to search for this location. Please try again.");
+        return;
       }
 
-      const results = await response.json();
-
-      if (results.length > 0) {
-        setPosition([
-          Number(results[0].lat),
-          Number(results[0].lon),
-        ]);
+      if (data.results?.length > 0) {
+        setPosition([data.results[0].lat, data.results[0].lon]);
       } else {
         alert("Location not found. Try another search.");
       }
     } catch {
-      alert("Unable to search for this location. Please try again.");
+      alert(
+        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
+      );
     } finally {
       setSearching(false);
     }
