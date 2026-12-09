@@ -1005,9 +1005,14 @@ textarea:focus {
   transition: .2s ease;
 }
 
-.secondary-button:hover {
+.secondary-button:hover:not(:disabled) {
   border-color: var(--teal);
   background: #EFF5F0;
+}
+
+.secondary-button:disabled {
+  opacity: .6;
+  cursor: not-allowed;
 }
 
 /* =========================================================

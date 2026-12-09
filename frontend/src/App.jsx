@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -240,6 +240,8 @@ function GeoMap({
 }) {
   const [search, setSearch] = useState("");
   const [searching, setSearching] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const mapRef = useRef(null);
 
   const currentLayer = MAP_LAYERS[layer];
 
@@ -290,6 +292,58 @@ function GeoMap({
     }
   }
 
+  // Downloads a satellite image (PNG) of the area currently visible on the map.
+  async function downloadImage() {
+    const map = mapRef.current;
+    if (!map || downloading) return;
+
+    const bounds = map.getBounds();
+    const center = map.getCenter();
+    const zoom = Math.round(map.getZoom());
+    const clamp = (value, limit) => Math.min(limit, Math.max(-limit, value));
+
+    const query = new URLSearchParams({
+      south: clamp(bounds.getSouth(), 85).toFixed(6),
+      west: clamp(bounds.getWest(), 180).toFixed(6),
+      north: clamp(bounds.getNorth(), 85).toFixed(6),
+      east: clamp(bounds.getEast(), 180).toFixed(6),
+      zoom: String(zoom),
+    });
+
+    setDownloading(true);
+
+    try {
+      const response = await fetch(`${API_URL}/api/imagery?${query}`);
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        alert(
+          data.error ||
+            "Unable to download the satellite image. Please try again."
+        );
+        return;
+      }
+
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = `GeoGuard_satellite_${center.lat.toFixed(4)}_${center.lng.toFixed(4)}_z${zoom}.png`;
+
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      URL.revokeObjectURL(url);
+    } catch {
+      alert(
+        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
+      );
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   return (
     <div className={`map-panel ${fullHeight ? "map-full" : ""}`}>
       <div className="map-toolbar">
@@ -310,6 +364,15 @@ function GeoMap({
 
         <div className="map-toolbar-actions">
           <button type="button" className="text-button" onClick={() => setPosition(DEFAULT_CENTER)}>Reset view</button>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={downloadImage}
+            disabled={downloading}
+            title="Download a satellite image of the area shown on the map"
+          >
+            {downloading ? "Preparing image..." : "Download satellite image"}
+          </button>
           <StatusBadge type="success">Map tiles available</StatusBadge>
         </div>
       </div>
@@ -327,6 +390,7 @@ function GeoMap({
 
       <div className="map-visual">
         <MapContainer
+          ref={mapRef}
           center={position}
           zoom={12}
           scrollWheelZoom={true}

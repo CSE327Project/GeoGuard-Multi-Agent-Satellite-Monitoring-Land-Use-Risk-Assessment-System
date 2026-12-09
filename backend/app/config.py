@@ -39,3 +39,10 @@ GEOCODER_USER_AGENT = os.getenv(
     "GEOCODER_USER_AGENT", "GeoGuard-CSE327-StudentProject/1.0"
 )
 GEOCODER_TIMEOUT_SECONDS = float(os.getenv("GEOCODER_TIMEOUT_SECONDS", "8"))
+
+# Satellite imagery download (Esri World Imagery tiles). {z}/{y}/{x} are filled in.
+IMAGERY_TILE_URL = os.getenv(
+    "IMAGERY_TILE_URL",
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+)
+IMAGERY_TIMEOUT_SECONDS = float(os.getenv("IMAGERY_TIMEOUT_SECONDS", "10"))
