@@ -40,6 +40,16 @@ GEOCODER_USER_AGENT = os.getenv(
 )
 GEOCODER_TIMEOUT_SECONDS = float(os.getenv("GEOCODER_TIMEOUT_SECONDS", "8"))
 
+# Street and terrain tiles for the map image download (satellite is set below).
+# {z}, {x} and {y} are filled in. OpenStreetMap asks apps to send a real
+# User-Agent (GEOCODER_USER_AGENT above) and not to download in bulk.
+STREET_TILE_URL = os.getenv(
+    "STREET_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+)
+TERRAIN_TILE_URL = os.getenv(
+    "TERRAIN_TILE_URL", "https://tile.opentopomap.org/{z}/{x}/{y}.png"
+)
+
 # Satellite imagery download (Esri World Imagery tiles). {z}/{y}/{x} are filled in.
 IMAGERY_TILE_URL = os.getenv(
     "IMAGERY_TILE_URL",

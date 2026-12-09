@@ -1,13 +1,15 @@
-"""Satellite image of the visible map area (FR4 / FR5).
+"""Map image of the visible map area (FR4 / FR5).
 
-The frontend sends the bounds and zoom level of the map the user is looking at.
-We download the covering Esri World Imagery tiles, stitch them together, crop to
-the exact area, add the required attribution and return one PNG.
+The frontend sends the bounds, zoom level and base layer (satellite, street or
+terrain) of the map the user is looking at. We download the covering tiles of
+that layer, stitch them together, crop to the exact area, add the required
+credit line and return one PNG.
 """
 
 import asyncio
 import io
 import math
+from dataclasses import dataclass
 
 import httpx
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
@@ -16,12 +18,13 @@ from app.config import (
     GEOCODER_USER_AGENT,
     IMAGERY_TILE_URL,
     IMAGERY_TIMEOUT_SECONDS,
+    STREET_TILE_URL,
+    TERRAIN_TILE_URL,
 )
 from app.errors import ApiError
 
 TILE_SIZE = 256
 PIXEL_TOLERANCE = 1e-6
-MAX_ZOOM = 19
 # Web-Mercator maps stop at about +/-85.05 degrees latitude.
 MAX_LATITUDE = 85.0511
 # Keeps one request small: 64 tiles is at most 2048 x 2048 pixels of imagery.
@@ -29,14 +32,45 @@ MAX_TILES = 64
 MAX_PARALLEL_DOWNLOADS = 8
 TILE_CACHE_MAX_ENTRIES = 256
 
-ATTRIBUTION_FULL = "Imagery: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
-ATTRIBUTION_SHORT = "Imagery: Esri"
+
+@dataclass(frozen=True)
+class Layer:
+    name: str  # used in messages, e.g. "street"
+    url: str  # tile address; {z}, {x} and {y} are filled in
+    max_zoom: int
+    credit: str  # drawn on the image (providers require it)
+    short_credit: str  # used when the image is too narrow for the full credit
+
+
+LAYERS: dict[str, Layer] = {
+    "satellite": Layer(
+        name="satellite",
+        url=IMAGERY_TILE_URL,
+        max_zoom=19,
+        credit="Imagery: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+        short_credit="Imagery: Esri",
+    ),
+    "street": Layer(
+        name="street",
+        url=STREET_TILE_URL,
+        max_zoom=19,
+        credit="Map data: © OpenStreetMap contributors",
+        short_credit="© OpenStreetMap contributors",
+    ),
+    "terrain": Layer(
+        name="terrain",
+        url=TERRAIN_TILE_URL,
+        max_zoom=17,
+        credit="Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap (CC-BY-SA)",
+        short_credit="© OpenStreetMap, OpenTopoMap",
+    ),
+}
 
 # Tests replace this with an httpx.MockTransport so no real network is used.
 _transport: httpx.AsyncBaseTransport | None = None
 
-# (zoom, x, y) -> tile image bytes. Oldest entry is dropped when full.
-_tile_cache: dict[tuple[int, int, int], bytes] = {}
+# (layer, zoom, x, y) -> tile image bytes. Oldest entry is dropped when full.
+_tile_cache: dict[tuple[str, int, int, int], bytes] = {}
 
 
 def clear_cache() -> None:
@@ -78,7 +112,7 @@ def plan_area(
 
 
 def validate_area(
-    south: float, west: float, north: float, east: float, zoom: int
+    south: float, west: float, north: float, east: float, zoom: int, layer: Layer
 ) -> None:
     if not (-MAX_LATITUDE <= south < north <= MAX_LATITUDE):
         raise ApiError(
@@ -93,28 +127,34 @@ def validate_area(
             "edge of the world and try again.",
             422,
         )
-    if not (0 <= zoom <= MAX_ZOOM):
-        raise ApiError(f"Invalid zoom: it must be between 0 and {MAX_ZOOM}.", 422)
+    if zoom < 0:
+        raise ApiError("Invalid zoom: it must not be negative.", 422)
+    if zoom > layer.max_zoom:
+        raise ApiError(
+            f"The {layer.name} map only goes up to zoom level {layer.max_zoom}. "
+            "Zoom out and try again.",
+            422,
+        )
 
 
 # ---------------------------------------------------------------- downloading
 
 
-def _cache_put(key: tuple[int, int, int], data: bytes) -> None:
+def _cache_put(key: tuple[str, int, int, int], data: bytes) -> None:
     if len(_tile_cache) >= TILE_CACHE_MAX_ENTRIES:
         _tile_cache.pop(next(iter(_tile_cache)))
     _tile_cache[key] = data
 
 
 async def _download_tile(
-    client: httpx.AsyncClient, zoom: int, x: int, y: int
+    client: httpx.AsyncClient, layer: Layer, zoom: int, x: int, y: int
 ) -> bytes:
-    key = (zoom, x, y)
+    key = (layer.name, zoom, x, y)
     cached = _tile_cache.get(key)
     if cached is not None:
         return cached
 
-    url = IMAGERY_TILE_URL.format(z=zoom, x=x, y=y)
+    url = layer.url.format(z=zoom, x=x, y=y)
     last_problem = "no response"
     for _attempt in range(2):  # one retry for a flaky connection
         try:
@@ -125,8 +165,8 @@ async def _download_tile(
 
         if response.status_code == 404:
             raise ApiError(
-                "Satellite imagery is not available for this area at this zoom "
-                "level. Zoom out and try again.",
+                f"Map imagery is not available for this area at this zoom "
+                f"level in the {layer.name} layer. Zoom out and try again.",
                 404,
             )
         if response.status_code == 200:
@@ -135,8 +175,7 @@ async def _download_tile(
         last_problem = f"HTTP {response.status_code}"
 
     raise ApiError(
-        "Satellite imagery is unavailable right now. Please try again "
-        f"({last_problem}).",
+        f"Map imagery is unavailable right now. Please try again ({last_problem}).",
         502,
     )
 
@@ -149,17 +188,17 @@ def _decode_tile(data: bytes) -> Image.Image:
         tile = Image.open(io.BytesIO(data))
         tile.load()
     except (UnidentifiedImageError, OSError):
-        raise ApiError("Satellite imagery provider returned an unreadable tile.", 502)
+        raise ApiError("The map provider returned an unreadable tile.", 502)
     if tile.size != (TILE_SIZE, TILE_SIZE):
-        raise ApiError("Satellite imagery provider returned an unexpected tile size.", 502)
+        raise ApiError("The map provider returned an unexpected tile size.", 502)
     return tile.convert("RGB")
 
 
-def _add_attribution(image: Image.Image) -> None:
-    """Draw the imagery credit on a dark strip along the bottom edge."""
+def _add_attribution(image: Image.Image, layer: Layer) -> None:
+    """Draw the provider's credit on a dark strip along the bottom edge."""
     draw = ImageDraw.Draw(image, "RGBA")
     font = ImageFont.load_default(size=12)
-    for text in (ATTRIBUTION_FULL, ATTRIBUTION_SHORT):
+    for text in (layer.credit, layer.short_credit):
         text_width = draw.textlength(text, font=font)
         if text_width + 12 <= image.width:
             strip_height = 20
@@ -171,10 +210,19 @@ def _add_attribution(image: Image.Image) -> None:
             return
 
 
-async def build_satellite_png(
-    south: float, west: float, north: float, east: float, zoom: int
+async def build_map_png(
+    layer_name: str,
+    south: float,
+    west: float,
+    north: float,
+    east: float,
+    zoom: int,
 ) -> bytes:
-    validate_area(south, west, north, east, zoom)
+    layer = LAYERS.get(layer_name)
+    if layer is None:
+        raise ApiError("Unknown map layer. Use satellite, street or terrain.", 422)
+
+    validate_area(south, west, north, east, zoom, layer)
     (left, top, right, bottom), columns, rows = plan_area(
         south, west, north, east, zoom
     )
@@ -190,7 +238,7 @@ async def build_satellite_png(
 
     async def limited(client: httpx.AsyncClient, x: int, y: int) -> bytes:
         async with gate:
-            return await _download_tile(client, zoom, x, y)
+            return await _download_tile(client, layer, zoom, x, y)
 
     async with httpx.AsyncClient(
         timeout=IMAGERY_TIMEOUT_SECONDS,
@@ -216,7 +264,7 @@ async def build_satellite_png(
         max(round(bottom - origin_y), round(top - origin_y) + 1),
     )
     result = canvas.crop(crop_box)
-    _add_attribution(result)
+    _add_attribution(result, layer)
 
     output = io.BytesIO()
     result.save(output, format="PNG")

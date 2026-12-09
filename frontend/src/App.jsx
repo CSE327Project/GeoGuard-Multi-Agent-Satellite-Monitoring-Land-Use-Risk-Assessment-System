@@ -292,7 +292,8 @@ function GeoMap({
     }
   }
 
-  // Downloads a satellite image (PNG) of the area currently visible on the map.
+  // Downloads an image (PNG) of the area currently visible on the map, in the
+  // base layer that is selected (satellite, street or terrain).
   async function downloadImage() {
     const map = mapRef.current;
     if (!map || downloading) return;
@@ -308,6 +309,7 @@ function GeoMap({
       north: clamp(bounds.getNorth(), 85).toFixed(6),
       east: clamp(bounds.getEast(), 180).toFixed(6),
       zoom: String(zoom),
+      layer,
     });
 
     setDownloading(true);
@@ -319,7 +321,7 @@ function GeoMap({
         const data = await response.json().catch(() => ({}));
         alert(
           data.error ||
-            "Unable to download the satellite image. Please try again."
+            "Unable to download the map image. Please try again."
         );
         return;
       }
@@ -328,7 +330,7 @@ function GeoMap({
       const link = document.createElement("a");
 
       link.href = url;
-      link.download = `GeoGuard_satellite_${center.lat.toFixed(4)}_${center.lng.toFixed(4)}_z${zoom}.png`;
+      link.download = `GeoGuard_${layer}_${center.lat.toFixed(4)}_${center.lng.toFixed(4)}_z${zoom}.png`;
 
       document.body.appendChild(link);
       link.click();
@@ -369,9 +371,9 @@ function GeoMap({
             className="secondary-button"
             onClick={downloadImage}
             disabled={downloading}
-            title="Download a satellite image of the area shown on the map"
+            title="Download an image of the area shown on the map, in the selected map layer"
           >
-            {downloading ? "Preparing image..." : "Download satellite image"}
+            {downloading ? "Preparing image..." : "Download map image"}
           </button>
           <StatusBadge type="success">Map tiles available</StatusBadge>
         </div>

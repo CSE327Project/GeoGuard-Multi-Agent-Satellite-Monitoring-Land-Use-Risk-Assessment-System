@@ -307,3 +307,114 @@ def test_failed_tiles_are_not_cached(client, fake_tile_server):
     assert first.status_code == 502
     assert second.status_code == 200
     assert len(requests) == 3
+
+
+# ------------------------------------------------------------------ map layers
+
+
+def zxy(request):
+    """(z, x, y) from an OpenStreetMap-style .../{z}/{x}/{y}.png URL."""
+    z, x, y = request.url.path.split("/")[-3:]
+    return int(z), int(x), int(y.removesuffix(".png"))
+
+
+def street_style_tiles(request):
+    _, x, y = zxy(request)
+    return httpx.Response(200, content=tile_png(tile_color(x, y)))
+
+
+@pytest.mark.parametrize("layer", ["street", "terrain"])
+def test_street_and_terrain_download_the_matching_tiles(client, fake_tile_server, layer):
+    requests = fake_tile_server(street_style_tiles)
+
+    response = client.get(
+        "/api/imagery", params={**area(300, 300, 700, 700, 2), "layer": layer}
+    )
+
+    assert response.status_code == 200
+    # These providers use .../{z}/{x}/{y}.png, not Esri's .../{z}/{y}/{x}.
+    assert sorted(zxy(r) for r in requests) == [(2, 1, 1), (2, 1, 2), (2, 2, 1), (2, 2, 2)]
+    assert all(r.url.path.endswith(".png") for r in requests)
+    assert all(r.headers["user-agent"] for r in requests)
+    assert response.headers["content-disposition"].startswith(
+        f'attachment; filename="GeoGuard_{layer}_'
+    )
+    image = open_png(response)
+    assert image.size == (400, 400)
+    # Tiles land in the right places (x = column, y = row).
+    assert image.getpixel((10, 10)) == tile_color(1, 1)
+    assert image.getpixel((390, 10)) == tile_color(2, 1)
+    assert image.getpixel((10, 370)) == tile_color(1, 2)
+    assert image.getpixel((390, 370)) == tile_color(2, 2)
+
+
+def test_satellite_is_the_default_layer(client, fake_tile_server):
+    requests = fake_tile_server(colored_tiles)
+
+    response = client.get("/api/imagery", params=area(300, 300, 700, 700, 2))
+
+    assert response.status_code == 200
+    # Esri order: .../{z}/{y}/{x}
+    assert sorted(zyx(r) for r in requests) == [(2, 1, 1), (2, 1, 2), (2, 2, 1), (2, 2, 2)]
+    assert 'filename="GeoGuard_satellite_' in response.headers["content-disposition"]
+
+
+@pytest.mark.parametrize("layer", ["satellite", "street", "terrain"])
+def test_every_layer_carries_its_credit_line(client, fake_tile_server, layer):
+    fake_tile_server(lambda request: httpx.Response(200, content=tile_png((120, 140, 160))))
+
+    response = client.get(
+        "/api/imagery", params={**area(300, 300, 700, 700, 2), "layer": layer}
+    )
+
+    image = open_png(response).convert("RGB")
+    strip = [image.getpixel((x, y)) for x in range(image.width) for y in range(382, 398)]
+    # The dark strip is there, and so is light text on it.
+    assert any(all(c < 100 for c in pixel) for pixel in strip)
+    assert any(all(c > 200 for c in pixel) for pixel in strip)
+    assert image.getpixel((395, 370)) == (120, 140, 160)  # picture above is untouched
+
+
+def test_layers_do_not_share_cached_tiles(client, fake_tile_server):
+    requests = fake_tile_server(lambda request: httpx.Response(200, content=tile_png()))
+    params = area(300, 300, 700, 700, 2)
+
+    client.get("/api/imagery", params={**params, "layer": "satellite"})
+    after_satellite = len(requests)
+    client.get("/api/imagery", params={**params, "layer": "street"})
+    after_street = len(requests)
+    client.get("/api/imagery", params={**params, "layer": "street"})
+
+    assert after_street == after_satellite * 2  # street fetched its own tiles
+    assert len(requests) == after_street  # a repeat of street came from the cache
+
+
+def test_terrain_stops_at_zoom_17(client, fake_tile_server):
+    requests = fake_tile_server(street_style_tiles)
+
+    ok = client.get("/api/imagery", params={**area(300, 300, 700, 700, 17), "layer": "terrain"})
+    too_far = client.get("/api/imagery", params={**area(300, 300, 700, 700, 18), "layer": "terrain"})
+
+    assert ok.status_code == 200
+    assert too_far.status_code == 422
+    message = too_far.json()["error"]
+    assert "terrain" in message and "17" in message and "Zoom out" in message
+    assert all(zxy(r)[0] == 17 for r in requests)  # nothing was fetched for zoom 18
+
+
+def test_street_still_works_at_zoom_19(client, fake_tile_server):
+    fake_tile_server(street_style_tiles)
+
+    response = client.get("/api/imagery", params={**area(300, 300, 700, 700, 19), "layer": "street"})
+
+    assert response.status_code == 200
+
+
+def test_an_unknown_layer_is_refused(client, fake_tile_server):
+    requests = fake_tile_server(colored_tiles)
+
+    response = client.get("/api/imagery", params={**GOOD, "layer": "weather"})
+
+    assert response.status_code == 422
+    assert "layer" in response.json()["error"]
+    assert requests == []
