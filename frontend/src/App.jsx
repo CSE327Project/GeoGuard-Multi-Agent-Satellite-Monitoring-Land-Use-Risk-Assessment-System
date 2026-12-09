@@ -942,21 +942,73 @@ function FloodAssessment() {
 // CHANGE DETECTION PAGE
 // ==========================================
 
+const ALIGNMENT_TEXT = {
+  good: "Good",
+  fair: "Fair",
+  poor: "Poor",
+  unknown: "Unknown",
+};
+
+function ChangeOverlayView({ afterUrl, overlay, showChanges }) {
+  return (
+    <div className="change-overlay-stage">
+      <div className="change-overlay-view">
+        <img src={afterUrl} alt="Later scene" />
+        {showChanges && (
+          <img
+            className="change-overlay-layer"
+            src={overlay}
+            alt="Detected changes highlighted in red"
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ChangeDetection() {
   const [before, setBefore] = useState(null);
   const [after, setAfter] = useState(null);
+  const [afterUrl, setAfterUrl] = useState("");
   const [beforeDate, setBeforeDate] = useState("");
   const [afterDate, setAfterDate] = useState("");
+  const [sensitivity, setSensitivity] = useState("medium");
   const [message, setMessage] = useState("");
-  const [prepared, setPrepared] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [showChanges, setShowChanges] = useState(true);
   const [split, setSplit] = useState(50);
+  const afterUrlRef = useRef("");
 
-  function compareImages() {
+  // Free the browser's copy of the later image when leaving the page.
+  useEffect(
+    () => () => {
+      if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
+    },
+    []
+  );
+
+  function clearResult() {
+    setResult(null);
+    setMessage("");
+  }
+
+  function chooseAfter(file) {
+    if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
+    afterUrlRef.current = URL.createObjectURL(file);
+    setAfterUrl(afterUrlRef.current);
+    setAfter(file);
+    clearResult();
+  }
+
+  async function compareImages() {
+    if (loading) return;
+
     if (!before || !after) {
       setMessage(
-        "Upload both the earlier and later images before preparing a comparison."
+        "Upload both the earlier and later images before comparing."
       );
-      setPrepared(false);
+      setResult(null);
       return;
     }
 
@@ -968,14 +1020,45 @@ function ChangeDetection() {
       setMessage(
         "The after-image date must be later than or equal to the before-image date."
       );
-      setPrepared(false);
+      setResult(null);
       return;
     }
 
-    setPrepared(true);
-    setMessage(
-      "Both images are selected and ready. A change-detection model is needed to align the scenes and calculate actual land-cover changes."
-    );
+    const form = new FormData();
+    form.append("before", before);
+    form.append("after", after);
+    if (beforeDate) form.append("before_date", beforeDate);
+    if (afterDate) form.append("after_date", afterDate);
+    form.append("sensitivity", sensitivity);
+
+    setLoading(true);
+    setMessage("");
+    setResult(null);
+
+    try {
+      const response = await fetch(`${API_URL}/api/change-detection`, {
+        method: "POST",
+        body: form,
+      });
+
+      // The backend always answers errors as { "error": "message" }.
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        setMessage(
+          data.error || "Unable to compare the images. Please try again."
+        );
+        return;
+      }
+
+      setResult(data);
+    } catch {
+      setMessage(
+        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
+      );
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -983,8 +1066,8 @@ function ChangeDetection() {
       <SectionHeading
         eyebrow="TEMPORAL ANALYSIS / LAND-SURFACE CHANGE"
         title="Change detection"
-        description="Compare two satellite scenes to prepare a temporal change-analysis request."
-        action={<StatusBadge type="warning">Analysis model required</StatusBadge>}
+        description="Compare two satellite scenes of the same area and highlight where they differ."
+        action={<StatusBadge type="success">Pixel comparison (no ML)</StatusBadge>}
       />
 
       <WorkflowSteps
@@ -994,7 +1077,7 @@ function ChangeDetection() {
           "Compare inputs",
           "Inspect change map",
         ]}
-        active={prepared ? 2 : before && after ? 1 : before || after ? 1 : 0}
+        active={result ? 3 : loading ? 2 : before || after ? 1 : 0}
       />
 
       <div className="change-upload-grid">
@@ -1007,8 +1090,7 @@ function ChangeDetection() {
             description="Select the baseline satellite scene."
             onFile={(file) => {
               setBefore(file);
-              setMessage("");
-              setPrepared(false);
+              clearResult();
             }}
           />
 
@@ -1020,7 +1102,7 @@ function ChangeDetection() {
               value={beforeDate}
               onChange={(e) => {
                 setBeforeDate(e.target.value);
-                setPrepared(false);
+                clearResult();
               }}
             />
           </label>
@@ -1039,11 +1121,7 @@ function ChangeDetection() {
           <FileUpload
             title="Upload later image"
             description="Select the later satellite scene."
-            onFile={(file) => {
-              setAfter(file);
-              setMessage("");
-              setPrepared(false);
-            }}
+            onFile={chooseAfter}
           />
 
           <label className="form-field date-field">
@@ -1054,7 +1132,7 @@ function ChangeDetection() {
               value={afterDate}
               onChange={(e) => {
                 setAfterDate(e.target.value);
-                setPrepared(false);
+                clearResult();
               }}
             />
           </label>
@@ -1069,7 +1147,7 @@ function ChangeDetection() {
 
       <Panel
         title="03 · Comparison workspace"
-        subtitle="Check the two inputs before sending them to a change-detection model"
+        subtitle="Check the two inputs, then run the comparison"
       >
         <div className="comparison-summary-row">
           <div>
@@ -1104,61 +1182,134 @@ function ChangeDetection() {
             />
 
             <div className="comparison-slider-caption">
-              Divider position: {split}% · Visual input review only; this is
-              not a computed change map.
+              Divider position: {split}% · Visual input review only; the
+              computed change map appears in the results below.
             </div>
           </div>
         )}
 
-        <button className="primary-button" onClick={compareImages}>
-          Prepare comparison <span>→</span>
+        <label className="form-field date-field">
+          <span>Sensitivity</span>
+          <select
+            className="form-control"
+            value={sensitivity}
+            onChange={(e) => {
+              setSensitivity(e.target.value);
+              clearResult();
+            }}
+          >
+            <option value="low">Low – only strong changes</option>
+            <option value="medium">Medium</option>
+            <option value="high">High – include subtle changes</option>
+          </select>
+        </label>
+
+        <button
+          className="primary-button"
+          onClick={compareImages}
+          disabled={loading}
+        >
+          {loading ? "Comparing images..." : "Compare images"}{" "}
+          {!loading && <span>→</span>}
         </button>
 
-        {message && (
-          <p className={`notice-message ${prepared ? "notice-info" : ""}`}>
-            {message}
-          </p>
-        )}
+        {message && <p className="notice-message">{message}</p>}
       </Panel>
 
       <Panel
         title="04 · Change-analysis results"
-        subtitle="No change metrics are generated in the frontend-only version"
+        subtitle={
+          result
+            ? "Pixel-by-pixel comparison of the two scenes"
+            : "Compare the two scenes to see where they differ"
+        }
       >
         <div className="info-tile-grid three">
           <InfoTile
             label="Changed area"
-            value="— km²"
-            detail="Awaiting model"
+            value={result ? `${result.changed_percent.toFixed(1)}%` : "— %"}
+            detail={
+              result
+                ? `${result.change_level_label} · share of the scene`
+                : "Not compared yet"
+            }
           />
           <InfoTile
             label="Change classes"
             value="—"
-            detail="Awaiting model"
+            detail="Needs the ML model"
           />
           <InfoTile
             label="Scene alignment"
-            value="Pending"
-            detail="Not processed"
-            tone="warning"
+            value={result ? ALIGNMENT_TEXT[result.alignment.label] : "Pending"}
+            detail={
+              result
+                ? result.alignment.score == null
+                  ? "Could not be measured"
+                  : `Similarity ${result.alignment.score.toFixed(2)}`
+                : "Not processed"
+            }
+            tone={
+              !result || result.alignment.label === "poor"
+                ? "warning"
+                : "neutral"
+            }
           />
         </div>
 
-        <div className="results-placeholder compact">
-          <div className="results-placeholder-icon">▣</div>
-          <div>
-            <strong>
-              {prepared
-                ? "Comparison request prepared"
-                : "Waiting for two input scenes"}
-            </strong>
-            <p>
-              {prepared
-                ? "The two images are selected. The frontend has not performed image registration, pixel comparison, or change classification."
-                : "Connect a change-detection model to produce a change mask, area statistics, and an interpretable summary."}
-            </p>
+        {result ? (
+          <>
+            <div className="change-result-toolbar">
+              <label className="change-toggle">
+                <input
+                  type="checkbox"
+                  checked={showChanges}
+                  onChange={(e) => setShowChanges(e.target.checked)}
+                />
+                Highlight changes in red
+              </label>
+              <small>
+                {result.changed_pixels.toLocaleString()} of{" "}
+                {result.total_pixels.toLocaleString()} pixels differ · compared
+                at {result.working_size.width} × {result.working_size.height}
+                {result.days_between != null &&
+                  ` · ${result.days_between} days apart`}
+              </small>
+            </div>
+
+            <ChangeOverlayView
+              afterUrl={afterUrl}
+              overlay={result.overlay}
+              showChanges={showChanges}
+            />
+
+            {result.warnings.map((warning) => (
+              <p className="notice-message" key={warning}>
+                {warning}
+              </p>
+            ))}
+
+            <p className="change-disclaimer">{result.disclaimer}</p>
+          </>
+        ) : (
+          <div className="results-placeholder compact">
+            <div className="results-placeholder-icon">▣</div>
+            <div>
+              <strong>
+                {loading
+                  ? "Comparing the images…"
+                  : before && after
+                    ? "Ready to compare"
+                    : "Waiting for two input scenes"}
+              </strong>
+              <p>
+                {loading
+                  ? "Aligning the scenes and measuring the differences."
+                  : "Upload both scenes and press Compare images. GeoGuard compares them pixel by pixel and highlights where they differ. Land-cover change classes need the ML model."}
+              </p>
+            </div>
           </div>
-        </div>
+        )}
       </Panel>
     </>
   );

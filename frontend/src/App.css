@@ -2525,3 +2525,74 @@ textarea:focus-visible {
     overflow: visible;
   }
 }
+
+/* =========================================================
+   CHANGE DETECTION RESULT
+========================================================= */
+
+.change-result-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+
+  margin: 16px 0 10px;
+}
+
+.change-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+
+  color: var(--navy);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.change-result-toolbar small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.change-overlay-stage {
+  padding: 10px;
+  text-align: center;
+
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #F6F9F4;
+}
+
+/* The box wraps the picture exactly, so the red layer lines up with it. */
+.change-overlay-view {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.change-overlay-view img:first-child {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 520px;
+}
+
+.change-overlay-view .change-overlay-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  pointer-events: none;
+}
+
+.change-disclaimer {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.5;
+}

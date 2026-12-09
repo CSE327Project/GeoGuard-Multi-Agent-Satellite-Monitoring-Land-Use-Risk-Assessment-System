@@ -56,3 +56,10 @@ IMAGERY_TILE_URL = os.getenv(
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
 )
 IMAGERY_TIMEOUT_SECONDS = float(os.getenv("IMAGERY_TIMEOUT_SECONDS", "10"))
+
+# Change detection (two uploaded images compared pixel by pixel).
+CHANGE_MAX_UPLOAD_MB = float(os.getenv("CHANGE_MAX_UPLOAD_MB", "10"))
+# Largest accepted picture, in pixels (width x height) - protects server memory.
+CHANGE_MAX_PIXELS = int(os.getenv("CHANGE_MAX_PIXELS", "40000000"))
+# Both images are shrunk so their longest side is at most this many pixels.
+CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))

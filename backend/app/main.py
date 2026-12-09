@@ -8,7 +8,7 @@ from app.errors import (
     api_error_handler,
     validation_error_handler,
 )
-from app.routes import health, imagery, search
+from app.routes import change_detection, health, imagery, search
 
 app = FastAPI(title="GeoGuard API")
 
@@ -25,3 +25,4 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
 app.include_router(health.router)
 app.include_router(search.router)
 app.include_router(imagery.router)
+app.include_router(change_detection.router)
