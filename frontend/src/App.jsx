@@ -28,16 +28,20 @@ const MAP_LAYERS = {
     name: "Satellite Imagery",
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     attribution: "Tiles © Esri",
+    maxZoom: 19,
   },
   street: {
     name: "Street Map",
     url: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
     attribution: "© OpenStreetMap contributors",
+    maxZoom: 19,
   },
   terrain: {
     name: "Terrain",
     url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
     attribution: "© OpenTopoMap contributors",
+    // OpenTopoMap has no tiles beyond zoom 17 (they would show up blank).
+    maxZoom: 17,
   },
 };
 
@@ -75,6 +79,21 @@ function MapController({ position, zoom }) {
       });
     }
   }, [position, zoom, map]);
+
+  return null;
+}
+
+// Keeps the map within the zoom range of the selected layer: the +/- buttons stop
+// at the limit, and switching to a layer with a lower limit zooms out to it.
+function LayerZoomLimit({ maxZoom }) {
+  const map = useMap();
+
+  useEffect(() => {
+    map.setMaxZoom(maxZoom);
+    if (map.getZoom() > maxZoom) {
+      map.setZoom(maxZoom);
+    }
+  }, [map, maxZoom]);
 
   return null;
 }
@@ -399,9 +418,13 @@ function GeoMap({
           style={{ height: "100%", width: "100%" }}
         >
           <TileLayer
+            key={layer}
             attribution={currentLayer.attribution}
             url={currentLayer.url}
+            maxZoom={currentLayer.maxZoom}
           />
+
+          <LayerZoomLimit maxZoom={currentLayer.maxZoom} />
 
           <MapController position={position} zoom={12} />
 
