@@ -63,3 +63,8 @@ CHANGE_MAX_UPLOAD_MB = float(os.getenv("CHANGE_MAX_UPLOAD_MB", "10"))
 CHANGE_MAX_PIXELS = int(os.getenv("CHANGE_MAX_PIXELS", "40000000"))
 # Both images are shrunk so their longest side is at most this many pixels.
 CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))
+
+# Reverse geocoding (coordinates -> nearest place name) for reports.
+NOMINATIM_REVERSE_URL = os.getenv(
+    "NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse"
+)

@@ -13,6 +13,7 @@ import httpx
 from app.config import (
     GEOCODER_TIMEOUT_SECONDS,
     GEOCODER_USER_AGENT,
+    NOMINATIM_REVERSE_URL,
     NOMINATIM_URL,
 )
 from app.errors import ApiError
@@ -27,12 +28,14 @@ MIN_SECONDS_BETWEEN_REQUESTS = 1.0
 _transport: httpx.AsyncBaseTransport | None = None
 
 _cache: dict[tuple[str, int], tuple[float, list[Place]]] = {}
+_reverse_cache: dict[tuple[float, float], tuple[float, str | None]] = {}
 _next_request_at = 0.0
 
 
 def clear_cache() -> None:
     global _next_request_at
     _cache.clear()
+    _reverse_cache.clear()
     _next_request_at = 0.0
 
 
@@ -140,3 +143,42 @@ async def search_places(query: str, limit: int = 5) -> list[Place]:
     places = [p for p in (_parse_place(item) for item in raw_results) if p]
     _cache_put(key, places)
     return places
+
+
+async def reverse_place(lat: float, lon: float) -> str | None:
+    """Name of the place at a coordinate (used in reports). None if there is none."""
+    key = (round(lat, 4), round(lon, 4))
+    entry = _reverse_cache.get(key)
+    if entry is not None and time.monotonic() - entry[0] <= CACHE_TTL_SECONDS:
+        return entry[1]
+
+    await _wait_for_turn()
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=GEOCODER_TIMEOUT_SECONDS,
+            headers={"User-Agent": GEOCODER_USER_AGENT},
+            transport=_transport,
+        ) as client:
+            response = await client.get(
+                NOMINATIM_REVERSE_URL,
+                params={"format": "jsonv2", "lat": lat, "lon": lon, "zoom": 14},
+            )
+    except httpx.HTTPError:
+        raise ApiError("Place lookup is unavailable right now.", 502)
+
+    if response.status_code != 200:
+        raise ApiError("Place lookup is unavailable right now.", 502)
+
+    try:
+        data = response.json()
+    except ValueError:
+        raise ApiError("Place lookup returned an unreadable response.", 502)
+
+    name = data.get("display_name") if isinstance(data, dict) else None
+    name = name.strip() if isinstance(name, str) and name.strip() else None
+    # Nominatim answers {"error": "Unable to geocode"} for open sea / empty areas.
+    if len(_reverse_cache) >= CACHE_MAX_ENTRIES:
+        del _reverse_cache[min(_reverse_cache, key=lambda k: _reverse_cache[k][0])]
+    _reverse_cache[key] = (time.monotonic(), name)
+    return name
