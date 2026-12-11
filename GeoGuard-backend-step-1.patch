@@ -1,0 +1,660 @@
+From b252db0a795d6aac064a78441ba72a0579dad493 Mon Sep 17 00:00:00 2001
+Date: Wed, 9 Dec 2026 02:44:09 +0600
+Subject: [PATCH] Backend foundation and location search endpoint
+
+- Convert requirements.txt from UTF-16 to UTF-8 so pip can read it; add httpx
+  and a requirements-dev.txt with pytest
+- Return every error (including bad input) as {"error": "..."}
+- Split routes into app/routes, add GET /api/search (Nominatim proxy with
+  validation, caching, rate limiting and clear error messages)
+- Add backend/.env.example and a pytest suite (19 tests, no real network)
+
+
+---
+ backend/.env.example              |   9 ++
+ backend/.gitignore                |   3 +-
+ backend/app/config.py             |  13 ++-
+ backend/app/errors.py             |  16 ++-
+ backend/app/main.py               |  15 ++-
+ backend/app/models/search.py      |  15 +++
+ backend/app/routes/health.py      |   8 ++
+ backend/app/routes/search.py      |  20 ++++
+ backend/app/services/geocoding.py | 142 +++++++++++++++++++++++
+ backend/pytest.ini                |   3 +
+ backend/requirements-dev.txt      |   2 +
+ backend/requirements.txt          | Bin 788 -> 423 bytes
+ backend/tests/conftest.py         |  40 +++++++
+ backend/tests/test_health.py      |  16 +++
+ backend/tests/test_search.py      | 186 ++++++++++++++++++++++++++++++
+ 15 files changed, 480 insertions(+), 8 deletions(-)
+ create mode 100644 backend/.env.example
+ create mode 100644 backend/app/models/search.py
+ create mode 100644 backend/app/routes/health.py
+ create mode 100644 backend/app/routes/search.py
+ create mode 100644 backend/app/services/geocoding.py
+ create mode 100644 backend/pytest.ini
+ create mode 100644 backend/requirements-dev.txt
+ create mode 100644 backend/tests/conftest.py
+ create mode 100644 backend/tests/test_health.py
+ create mode 100644 backend/tests/test_search.py
+
+diff --git a/backend/.env.example b/backend/.env.example
+new file mode 100644
+index 0000000..399d28c
+--- /dev/null
++++ b/backend/.env.example
+@@ -0,0 +1,9 @@
++# Copy this file to ".env" (same folder) and fill in your own values.
++# ".env" is git-ignored, so keys are never committed.
++
++FRONTEND_ORIGIN=http://localhost:5173
++LLM_API_KEY=
++
++# Nominatim asks apps to identify themselves. Put your project name and an
++# email address, e.g. GeoGuard-CSE327/1.0 (yourname@example.com)
++GEOCODER_USER_AGENT=GeoGuard-CSE327-StudentProject/1.0
+diff --git a/backend/.gitignore b/backend/.gitignore
+index c5bd6df..b863041 100644
+--- a/backend/.gitignore
++++ b/backend/.gitignore
+@@ -1,3 +1,4 @@
+ venv/
+ __pycache__/
+-.env
+\ No newline at end of file
++.env
++.pytest_cache/
+diff --git a/backend/app/config.py b/backend/app/config.py
+index ce9bf13..5876f00 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -4,4 +4,15 @@ from dotenv import load_dotenv
+ load_dotenv()
+ 
+ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+\ No newline at end of file
++LLM_API_KEY = os.getenv("LLM_API_KEY", "")
++
++# Location search (OpenStreetMap Nominatim).
++# Nominatim's usage policy asks every application to identify itself with a
++# User-Agent, ideally with a contact address. Set GEOCODER_USER_AGENT in .env.
++NOMINATIM_URL = os.getenv(
++    "NOMINATIM_URL", "https://nominatim.openstreetmap.org/search"
++)
++GEOCODER_USER_AGENT = os.getenv(
++    "GEOCODER_USER_AGENT", "GeoGuard-CSE327-StudentProject/1.0"
++)
++GEOCODER_TIMEOUT_SECONDS = float(os.getenv("GEOCODER_TIMEOUT_SECONDS", "8"))
+diff --git a/backend/app/errors.py b/backend/app/errors.py
+index 761d16e..4fa21d8 100644
+--- a/backend/app/errors.py
++++ b/backend/app/errors.py
+@@ -1,4 +1,5 @@
+ from fastapi import Request
++from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ 
+ 
+@@ -9,4 +10,17 @@ class ApiError(Exception):
+ 
+ 
+ async def api_error_handler(request: Request, exc: ApiError):
+-    return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
+\ No newline at end of file
++    return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
++
++
++async def validation_error_handler(request: Request, exc: RequestValidationError):
++    """Return bad input in the same {"error": "..."} shape as every other error,
++    so the frontend only has to handle one format."""
++    errors = exc.errors()
++    if errors:
++        first = errors[0]
++        field = str(first["loc"][-1]) if first.get("loc") else "request"
++        message = f"Invalid '{field}': {first.get('msg', 'invalid value')}"
++    else:
++        message = "Invalid request."
++    return JSONResponse(status_code=422, content={"error": message})
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 193d861..ec968a5 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -1,8 +1,14 @@
+ from fastapi import FastAPI
++from fastapi.exceptions import RequestValidationError
+ from fastapi.middleware.cors import CORSMiddleware
+ 
+ from app.config import FRONTEND_ORIGIN
+-from app.errors import ApiError, api_error_handler
++from app.errors import (
++    ApiError,
++    api_error_handler,
++    validation_error_handler,
++)
++from app.routes import health, search
+ 
+ app = FastAPI(title="GeoGuard API")
+ 
+@@ -14,8 +20,7 @@ app.add_middleware(
+ )
+ 
+ app.add_exception_handler(ApiError, api_error_handler)
++app.add_exception_handler(RequestValidationError, validation_error_handler)
+ 
+-
+-@app.get("/api/health")
+-def health():
+-    return {"status": "ok"}
+\ No newline at end of file
++app.include_router(health.router)
++app.include_router(search.router)
+diff --git a/backend/app/models/search.py b/backend/app/models/search.py
+new file mode 100644
+index 0000000..0860d18
+--- /dev/null
++++ b/backend/app/models/search.py
+@@ -0,0 +1,15 @@
++from pydantic import BaseModel
++
++
++class Place(BaseModel):
++    name: str
++    lat: float
++    lon: float
++    kind: str | None = None
++    # [south, north, west, east] in degrees, when the geocoder provides it.
++    bounding_box: list[float] | None = None
++
++
++class SearchResponse(BaseModel):
++    query: str
++    results: list[Place]
+diff --git a/backend/app/routes/health.py b/backend/app/routes/health.py
+new file mode 100644
+index 0000000..c62d947
+--- /dev/null
++++ b/backend/app/routes/health.py
+@@ -0,0 +1,8 @@
++from fastapi import APIRouter
++
++router = APIRouter(prefix="/api", tags=["health"])
++
++
++@router.get("/health")
++def health():
++    return {"status": "ok"}
+diff --git a/backend/app/routes/search.py b/backend/app/routes/search.py
+new file mode 100644
+index 0000000..2a2f12c
+--- /dev/null
++++ b/backend/app/routes/search.py
+@@ -0,0 +1,20 @@
++from fastapi import APIRouter, Query
++
++from app.errors import ApiError
++from app.models.search import SearchResponse
++from app.services import geocoding
++
++router = APIRouter(prefix="/api", tags=["search"])
++
++
++@router.get("/search", response_model=SearchResponse)
++async def search(
++    q: str = Query(..., max_length=200, description="Place name or address"),
++    limit: int = Query(5, ge=1, le=10),
++):
++    query = q.strip()
++    if len(query) < 2:
++        raise ApiError("Enter at least 2 characters to search for a place.", 422)
++
++    results = await geocoding.search_places(query, limit)
++    return SearchResponse(query=query, results=results)
+diff --git a/backend/app/services/geocoding.py b/backend/app/services/geocoding.py
+new file mode 100644
+index 0000000..9f0f714
+--- /dev/null
++++ b/backend/app/services/geocoding.py
+@@ -0,0 +1,142 @@
++"""Location search through OpenStreetMap Nominatim (FR4).
++
++The browser calls our API instead of Nominatim directly, so the User-Agent,
++caching and the one-request-per-second limit required by Nominatim's usage
++policy are handled in one place.
++"""
++
++import asyncio
++import time
++
++import httpx
++
++from app.config import (
++    GEOCODER_TIMEOUT_SECONDS,
++    GEOCODER_USER_AGENT,
++    NOMINATIM_URL,
++)
++from app.errors import ApiError
++from app.models.search import Place
++
++CACHE_TTL_SECONDS = 3600
++CACHE_MAX_ENTRIES = 256
++# Nominatim allows at most one request per second.
++MIN_SECONDS_BETWEEN_REQUESTS = 1.0
++
++# Tests replace this with an httpx.MockTransport so no real network is used.
++_transport: httpx.AsyncBaseTransport | None = None
++
++_cache: dict[tuple[str, int], tuple[float, list[Place]]] = {}
++_next_request_at = 0.0
++
++
++def clear_cache() -> None:
++    global _next_request_at
++    _cache.clear()
++    _next_request_at = 0.0
++
++
++def _cache_get(key: tuple[str, int]) -> list[Place] | None:
++    entry = _cache.get(key)
++    if entry is None:
++        return None
++    stored_at, places = entry
++    if time.monotonic() - stored_at > CACHE_TTL_SECONDS:
++        del _cache[key]
++        return None
++    return places
++
++
++def _cache_put(key: tuple[str, int], places: list[Place]) -> None:
++    if len(_cache) >= CACHE_MAX_ENTRIES:
++        oldest = min(_cache, key=lambda k: _cache[k][0])
++        del _cache[oldest]
++    _cache[key] = (time.monotonic(), places)
++
++
++async def _wait_for_turn() -> None:
++    """Space upstream calls at least MIN_SECONDS_BETWEEN_REQUESTS apart."""
++    global _next_request_at
++    now = time.monotonic()
++    wait = max(0.0, _next_request_at - now)
++    _next_request_at = max(now, _next_request_at) + MIN_SECONDS_BETWEEN_REQUESTS
++    if wait > 0:
++        await asyncio.sleep(wait)
++
++
++def _parse_place(item: object) -> Place | None:
++    """Turn one Nominatim result into a Place; return None if it is unusable."""
++    if not isinstance(item, dict):
++        return None
++    try:
++        lat = float(item["lat"])
++        lon = float(item["lon"])
++    except (KeyError, TypeError, ValueError):
++        return None
++    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
++        return None
++
++    name = item.get("display_name")
++    if not isinstance(name, str) or not name.strip():
++        return None
++
++    bounding_box = None
++    raw_box = item.get("boundingbox")
++    if isinstance(raw_box, list) and len(raw_box) == 4:
++        try:
++            bounding_box = [float(value) for value in raw_box]
++        except (TypeError, ValueError):
++            bounding_box = None
++
++    kind = item.get("type")
++    return Place(
++        name=name,
++        lat=lat,
++        lon=lon,
++        kind=kind if isinstance(kind, str) else None,
++        bounding_box=bounding_box,
++    )
++
++
++async def search_places(query: str, limit: int = 5) -> list[Place]:
++    key = (query.lower(), limit)
++    cached = _cache_get(key)
++    if cached is not None:
++        return cached
++
++    await _wait_for_turn()
++
++    try:
++        async with httpx.AsyncClient(
++            timeout=GEOCODER_TIMEOUT_SECONDS,
++            headers={"User-Agent": GEOCODER_USER_AGENT},
++            transport=_transport,
++        ) as client:
++            response = await client.get(
++                NOMINATIM_URL,
++                params={"format": "jsonv2", "limit": limit, "q": query},
++            )
++    except httpx.HTTPError:
++        raise ApiError(
++            "Location search is unavailable right now. Please try again.", 502
++        )
++
++    if response.status_code == 429:
++        raise ApiError(
++            "Location search is busy. Please wait a moment and try again.", 503
++        )
++    if response.status_code != 200:
++        raise ApiError(
++            "Location search is unavailable right now. Please try again.", 502
++        )
++
++    try:
++        raw_results = response.json()
++    except ValueError:
++        raise ApiError("Location search returned an unreadable response.", 502)
++    if not isinstance(raw_results, list):
++        raise ApiError("Location search returned an unreadable response.", 502)
++
++    places = [p for p in (_parse_place(item) for item in raw_results) if p]
++    _cache_put(key, places)
++    return places
+diff --git a/backend/pytest.ini b/backend/pytest.ini
+new file mode 100644
+index 0000000..c7b23ec
+--- /dev/null
++++ b/backend/pytest.ini
+@@ -0,0 +1,3 @@
++[pytest]
++pythonpath = .
++testpaths = tests
+diff --git a/backend/requirements-dev.txt b/backend/requirements-dev.txt
+new file mode 100644
+index 0000000..34f9f1e
+--- /dev/null
++++ b/backend/requirements-dev.txt
+@@ -0,0 +1,2 @@
++-r requirements.txt
++pytest==9.2.0
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index ac138481cef3a6120c7e996f4fa863974091a888..0c868b35b329dab5ee507ed45818af87762b04b3 100644
+GIT binary patch
+literal 423
+zcmX|-v2MdK3`BSRiwRMYon+w9y#=~<3RIb?g*cL6F=_Poh14M9J>KyMx)_r<;dz*o
+zC(@u{uiOht&0HEjfL1Qnkccec1X_9CB%A}0(PjcfFk1OF_zTeiMnH9TMO+RojTQmb
+zg4jh%FCy8ejfoI69J`j3)?Rje8XnDVnhJAtL_093QsyYU@|9()LoYzEZD+2tixNDM
+z0kmLW;Pl^QVAL?GTxCgdn3Hh4w|>*D9bRv%gzPqH%^G%Aeb%qHk9VR8G+0%{Z7YlP
+zyHSHyQgetuLx?4_mylvhS{R>$6F-Dw2`QG>=Wh4l)7FjS2wMF*@yj`^?b8UmM)<oV
+Le_?544_5sFqkVxi
+
+literal 788
+zcmZvaK~IA~6okLCi9e-HX~F8D2k)AA_0%9xOG<YMY^(fvH9NpU8V{R2ym|BH&Ai{A
+z6obLyNO2V8EXc8B?AWnlskh~xJO0BuI%*2qfPYlai0>$|s>LjccnH;uijs_zs=g}`
+z!gn4>X{D*A49pQRQNSFDh-S5k`G~_&<FHt&nYO1ey(Gtws(-_hHIXJ;ZDZs`MZuW@
+zM?=SgG^p_^;@QNSj$HmY?c}{%OR3*F7V|A;PllzT2<Sv!Cjsp^VlhJ^J{`kVXg}Zc
+zPs|hc%!NuiYEl}UI>sb7L(dx>?>zI$i|W05BV+G<BL}>fy~f`Ap2?@wXJ2CYWTC&6
+zdzq$t<>L)`7y7;CJ$nkihrL?ei5arGy_E}B`Re_eSQA~$N?N{jzZpjkl+xW_q}S~8
+S9Z>}zw7Tz;k{waou=^i{DRvtG
+
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+new file mode 100644
+index 0000000..2efbda3
+--- /dev/null
++++ b/backend/tests/conftest.py
+@@ -0,0 +1,40 @@
++import httpx
++import pytest
++from fastapi.testclient import TestClient
++
++from app.main import app
++from app.services import geocoding
++
++
++@pytest.fixture(autouse=True)
++def isolated_geocoder(monkeypatch):
++    """Every test starts with an empty cache, no throttling and no real network."""
++    geocoding.clear_cache()
++    monkeypatch.setattr(geocoding, "MIN_SECONDS_BETWEEN_REQUESTS", 0.0)
++    monkeypatch.setattr(geocoding, "_transport", None)
++    yield
++    geocoding.clear_cache()
++
++
++@pytest.fixture
++def client():
++    return TestClient(app)
++
++
++@pytest.fixture
++def fake_nominatim(monkeypatch):
++    """Install a fake Nominatim. Returns the list of requests it received."""
++
++    def install(handler):
++        received: list[httpx.Request] = []
++
++        def recording_handler(request: httpx.Request) -> httpx.Response:
++            received.append(request)
++            return handler(request)
++
++        monkeypatch.setattr(
++            geocoding, "_transport", httpx.MockTransport(recording_handler)
++        )
++        return received
++
++    return install
+diff --git a/backend/tests/test_health.py b/backend/tests/test_health.py
+new file mode 100644
+index 0000000..6fe3139
+--- /dev/null
++++ b/backend/tests/test_health.py
+@@ -0,0 +1,16 @@
++def test_health_ok(client):
++    response = client.get("/api/health")
++    assert response.status_code == 200
++    assert response.json() == {"status": "ok"}
++
++
++def test_cors_allows_the_vite_frontend(client):
++    response = client.options(
++        "/api/health",
++        headers={
++            "Origin": "http://localhost:5173",
++            "Access-Control-Request-Method": "GET",
++        },
++    )
++    assert response.status_code == 200
++    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+diff --git a/backend/tests/test_search.py b/backend/tests/test_search.py
+new file mode 100644
+index 0000000..943f146
+--- /dev/null
++++ b/backend/tests/test_search.py
+@@ -0,0 +1,186 @@
++import httpx
++
++DHAKA = {
++    "lat": "23.7644025",
++    "lon": "90.389015",
++    "display_name": "Dhaka, Dhaka District, Dhaka Division, Bangladesh",
++    "type": "administrative",
++    "boundingbox": ["23.6", "23.9", "90.3", "90.5"],
++}
++
++
++def respond_with(payload, status=200):
++    return lambda request: httpx.Response(status, json=payload)
++
++
++def test_search_returns_parsed_places(client, fake_nominatim):
++    requests = fake_nominatim(respond_with([DHAKA]))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 200
++    assert response.json() == {
++        "query": "Dhaka",
++        "results": [
++            {
++                "name": "Dhaka, Dhaka District, Dhaka Division, Bangladesh",
++                "lat": 23.7644025,
++                "lon": 90.389015,
++                "kind": "administrative",
++                "bounding_box": [23.6, 23.9, 90.3, 90.5],
++            }
++        ],
++    }
++    # Nominatim's policy needs an identifying User-Agent on every request.
++    assert len(requests) == 1
++    assert requests[0].headers["user-agent"]
++    assert requests[0].url.params["q"] == "Dhaka"
++    assert requests[0].url.params["limit"] == "5"
++
++
++def test_search_trims_the_query(client, fake_nominatim):
++    requests = fake_nominatim(respond_with([DHAKA]))
++
++    response = client.get("/api/search", params={"q": "  Dhaka  "})
++
++    assert response.json()["query"] == "Dhaka"
++    assert requests[0].url.params["q"] == "Dhaka"
++
++
++def test_search_passes_limit_through(client, fake_nominatim):
++    requests = fake_nominatim(respond_with([DHAKA]))
++
++    client.get("/api/search", params={"q": "Dhaka", "limit": 3})
++
++    assert requests[0].url.params["limit"] == "3"
++
++
++def test_search_with_no_matches_is_an_empty_list_not_an_error(client, fake_nominatim):
++    fake_nominatim(respond_with([]))
++
++    response = client.get("/api/search", params={"q": "zzzzzzzz"})
++
++    assert response.status_code == 200
++    assert response.json()["results"] == []
++
++
++def test_search_skips_malformed_results(client, fake_nominatim):
++    bad_items = [
++        {"lat": "abc", "lon": "90", "display_name": "Bad latitude"},
++        {"lat": "95", "lon": "90", "display_name": "Latitude out of range"},
++        {"lat": "10", "lon": "20"},
++        "not an object",
++    ]
++    fake_nominatim(respond_with(bad_items + [DHAKA]))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    names = [place["name"] for place in response.json()["results"]]
++    assert names == [DHAKA["display_name"]]
++
++
++def test_search_ignores_a_broken_bounding_box(client, fake_nominatim):
++    item = {**DHAKA, "boundingbox": ["x", "y"]}
++    fake_nominatim(respond_with([item]))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.json()["results"][0]["bounding_box"] is None
++
++
++def test_search_requires_q(client):
++    response = client.get("/api/search")
++
++    assert response.status_code == 422
++    assert "q" in response.json()["error"]
++
++
++def test_search_rejects_a_too_short_query(client):
++    response = client.get("/api/search", params={"q": " a "})
++
++    assert response.status_code == 422
++    assert response.json() == {
++        "error": "Enter at least 2 characters to search for a place."
++    }
++
++
++def test_search_rejects_an_overlong_query(client):
++    response = client.get("/api/search", params={"q": "x" * 201})
++
++    assert response.status_code == 422
++    assert "error" in response.json()
++
++
++def test_search_rejects_a_bad_limit(client):
++    for limit in (0, 11, "many"):
++        response = client.get("/api/search", params={"q": "Dhaka", "limit": limit})
++        assert response.status_code == 422
++        assert "limit" in response.json()["error"]
++
++
++def test_upstream_server_error_becomes_502(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(500, text="boom"))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 502
++    assert "unavailable" in response.json()["error"]
++
++
++def test_upstream_rate_limit_becomes_503(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(429))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 503
++    assert "busy" in response.json()["error"]
++
++
++def test_upstream_timeout_becomes_502(client, fake_nominatim):
++    def time_out(request):
++        raise httpx.ReadTimeout("too slow", request=request)
++
++    fake_nominatim(time_out)
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 502
++    assert "unavailable" in response.json()["error"]
++
++
++def test_upstream_garbage_becomes_502(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(200, text="<html>not json</html>"))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 502
++
++
++def test_upstream_unexpected_json_shape_becomes_502(client, fake_nominatim):
++    fake_nominatim(respond_with({"error": "something else"}))
++
++    response = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert response.status_code == 502
++
++
++def test_repeated_search_is_served_from_cache(client, fake_nominatim):
++    requests = fake_nominatim(respond_with([DHAKA]))
++
++    first = client.get("/api/search", params={"q": "Dhaka"})
++    second = client.get("/api/search", params={"q": "dhaka"})
++
++    assert first.json()["results"] == second.json()["results"]
++    assert len(requests) == 1
++
++
++def test_failed_search_is_not_cached(client, fake_nominatim):
++    responses = [httpx.Response(500), httpx.Response(200, json=[DHAKA])]
++    requests = fake_nominatim(lambda request: responses.pop(0))
++
++    first = client.get("/api/search", params={"q": "Dhaka"})
++    second = client.get("/api/search", params={"q": "Dhaka"})
++
++    assert first.status_code == 502
++    assert second.status_code == 200
++    assert len(requests) == 2
+-- 
+2.43.0
+
