@@ -1,0 +1,30 @@
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.pytest_cache/
+
+# Logs
+*.log
+
+# Editor and operating system
+.idea/
+.DS_Store
+Thumbs.db
+
+# Vite cache
+.vite/
