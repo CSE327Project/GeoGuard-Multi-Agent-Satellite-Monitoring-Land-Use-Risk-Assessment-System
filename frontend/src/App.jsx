@@ -1,3 +1,4 @@
+
 import { useEffect, useMemo, useState } from "react";
 import {
   MapContainer,
@@ -15,6 +16,7 @@ import "./App.css";
 // GEOGUARD CONFIGURATION
 // ==========================================
 
+const API_URL = "http://127.0.0.1:8001";
 const DEFAULT_CENTER = [23.8103, 90.4125];
 
 const MAP_LAYERS = {
@@ -35,47 +37,92 @@ const MAP_LAYERS = {
   },
 };
 
-// ==========================================
-// MAP MARKER
-// ==========================================
-
 const orangeMarker = L.divIcon({
   className: "geoguard-marker",
-  html: `
-    <div style="
-      width: 18px;
-      height: 18px;
-      background: #C87535;
-      border: 3px solid white;
-      border-radius: 50%;
-      box-shadow: 0 2px 8px rgba(0,0,0,.35);
-    "></div>
-  `,
+  html: `<div style="width:18px;height:18px;background:#C87535;border:3px solid white;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,.35)"></div>`,
   iconSize: [18, 18],
   iconAnchor: [9, 9],
 });
 
 // ==========================================
-// MAP CONTROLLER
+// SHARED UTILITIES
 // ==========================================
 
-function MapController({ position, zoom }) {
-  const map = useMap();
+async function apiRequest(url, options = {}) {
+  const response = await fetch(url, options);
 
-  useEffect(() => {
-    if (position) {
-      map.flyTo(position, zoom || 12, {
-        duration: 1.2,
-      });
+  if (!response.ok) {
+    let message = `Server error (${response.status})`;
+
+    try {
+      const data = await response.clone().json();
+
+      message =
+        typeof data.detail === "string"
+          ? data.detail
+          : JSON.stringify(data.detail || data);
+    } catch {
+      const responseText = await response.text().catch(() => "");
+      if (responseText) message = responseText;
     }
-  }, [position, zoom, map]);
 
-  return null;
+    throw new Error(message);
+  }
+
+  return response;
 }
 
-// ==========================================
-// REUSABLE COMPONENTS
-// ==========================================
+function formatBytes(bytes) {
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+
+  link.href = url;
+  link.download = filename;
+
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function getCoordinatorDecision(data) {
+  return (
+    data?.decision ||
+    data?.result?.decision ||
+    data?.result?.result?.decision ||
+    {}
+  );
+}
+
+function getCoordinatorIntent(data) {
+  const decision = getCoordinatorDecision(data);
+
+  return String(
+    decision?.intent ||
+      data?.intent ||
+      data?.result?.intent ||
+      ""
+  ).toLowerCase();
+}
+
+function getCoordinatorSpecialistResult(data) {
+  return (
+    data?.analysis_result ||
+    data?.satellite_results ||
+    data?.satellite_images ||
+    data?.result?.analysis_result ||
+    data?.result?.satellite_results ||
+    data?.result?.satellite_images ||
+    data?.result?.result ||
+    data?.result ||
+    data
+  );
+}
 
 function Icon({ children }) {
   return <span className="gg-icon">{children}</span>;
@@ -90,21 +137,6 @@ function SectionHeading({ eyebrow, title, description, action }) {
         {description && <p>{description}</p>}
       </div>
       {action && <div>{action}</div>}
-    </div>
-  );
-}
-
-function MetricCard({ icon, label, value, detail, tone = "orange" }) {
-  return (
-    <div className="metric-card">
-      <div className={`metric-icon ${tone}`}>
-        <Icon>{icon}</Icon>
-      </div>
-      <div className="metric-information">
-        <span>{label}</span>
-        <h2>{value}</h2>
-        <small>{detail}</small>
-      </div>
     </div>
   );
 }
@@ -133,15 +165,35 @@ function Panel({ title, subtitle, action, children }) {
   );
 }
 
-function FileUpload({ title, description, onFile, accept = "image/*" }) {
+function MetricCard({ icon, label, value, detail, tone = "orange" }) {
+  return (
+    <div className="metric-card">
+      <div className={`metric-icon ${tone}`}>
+        <Icon>{icon}</Icon>
+      </div>
+      <div className="metric-information">
+        <span>{label}</span>
+        <h2>{value}</h2>
+        <small>{detail}</small>
+      </div>
+    </div>
+  );
+}
+
+function FileUpload({
+  title,
+  description,
+  onFile,
+  accept = "image/*",
+}) {
   const [fileName, setFileName] = useState("");
 
   function handleFile(event) {
-    const file = event.target.files?.[0];
+    const selected = event.target.files?.[0];
 
-    if (file) {
-      setFileName(file.name);
-      onFile(file);
+    if (selected) {
+      setFileName(selected.name);
+      onFile(selected);
     }
   }
 
@@ -169,12 +221,14 @@ function ImagePreview({ file, label, emptyText = "No image selected" }) {
   const [src, setSrc] = useState("");
 
   useEffect(() => {
-    if (!file) {
+    if (!file || !file.type?.startsWith("image/")) {
       setSrc("");
       return undefined;
     }
+
     const objectUrl = URL.createObjectURL(file);
     setSrc(objectUrl);
+
     return () => URL.revokeObjectURL(objectUrl);
   }, [file]);
 
@@ -182,19 +236,48 @@ function ImagePreview({ file, label, emptyText = "No image selected" }) {
     <div className="image-preview-card">
       <div className="image-preview-heading">
         <span>{label}</span>
-        {file && <small>{(file.size / 1024 / 1024).toFixed(2)} MB</small>}
+        {file && <small>{formatBytes(file.size)}</small>}
       </div>
+
       {src ? (
-        <img src={src} alt={`${label} preview`} />
+        <img src={src} alt={label} />
       ) : (
         <div className="image-preview-empty">
           <span>▧</span>
-          <strong>{emptyText}</strong>
-          <small>Image preview will appear here</small>
+          <strong>{file ? "GeoTIFF selected" : emptyText}</strong>
+          <small>{file ? file.name : "Image preview will appear here"}</small>
         </div>
       )}
-      {file && <div className="image-preview-filename" title={file.name}>{file.name}</div>}
+
+      {file && (
+        <div className="image-preview-filename" title={file.name}>
+          {file.name}
+        </div>
+      )}
     </div>
+  );
+}
+
+function Notice({ message, type = "info" }) {
+  if (!message) return null;
+
+  return (
+    <div className={`notice-message notice-${type}`}>
+      {message}
+    </div>
+  );
+}
+
+function LoadingButton({ loading, children, onClick }) {
+  return (
+    <button
+      type="button"
+      className="primary-button"
+      onClick={onClick}
+      disabled={loading}
+    >
+      {loading ? "Processing..." : children}
+    </button>
   );
 }
 
@@ -202,8 +285,15 @@ function WorkflowSteps({ steps, active = 0 }) {
   return (
     <div className="workflow-steps">
       {steps.map((step, index) => (
-        <div className={`workflow-step ${index < active ? "complete" : ""} ${index === active ? "current" : ""}`} key={step}>
-          <span>{index < active ? "✓" : String(index + 1).padStart(2, "0")}</span>
+        <div
+          className={`workflow-step ${
+            index < active ? "complete" : ""
+          } ${index === active ? "current" : ""}`}
+          key={step}
+        >
+          <span>
+            {index < active ? "✓" : String(index + 1).padStart(2, "0")}
+          </span>
           <small>{step}</small>
         </div>
       ))}
@@ -211,19 +301,21 @@ function WorkflowSteps({ steps, active = 0 }) {
   );
 }
 
-function InfoTile({ label, value, detail, tone = "neutral" }) {
-  return (
-    <div className={`info-tile ${tone}`}>
-      <span>{label}</span>
-      <strong>{value}</strong>
-      {detail && <small>{detail}</small>}
-    </div>
-  );
-}
+// ==========================================
+// MAP COMPONENTS
+// ==========================================
 
-// ==========================================
-// INTERACTIVE MAP
-// ==========================================
+function MapController({ position }) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (position) {
+      map.flyTo(position, 12, { duration: 1.2 });
+    }
+  }, [position, map]);
+
+  return null;
+}
 
 function GeoMap({
   position,
@@ -234,15 +326,15 @@ function GeoMap({
 }) {
   const [search, setSearch] = useState("");
   const [searching, setSearching] = useState(false);
+  const [error, setError] = useState("");
 
-  const currentLayer = MAP_LAYERS[layer];
+  const currentLayer = MAP_LAYERS[layer] || MAP_LAYERS.satellite;
 
   async function searchLocation(event) {
     event.preventDefault();
 
     if (!search.trim()) return;
 
-    // Accept latitude, longitude directly.
     const coordinates = search.split(",").map(Number);
 
     if (
@@ -252,10 +344,12 @@ function GeoMap({
       Math.abs(coordinates[1]) <= 180
     ) {
       setPosition(coordinates);
+      setError("");
       return;
     }
 
     setSearching(true);
+    setError("");
 
     try {
       const response = await fetch(
@@ -263,21 +357,21 @@ function GeoMap({
       );
 
       if (!response.ok) {
-        throw new Error("Location search failed");
+        throw new Error("Location search failed.");
       }
 
       const results = await response.json();
 
-      if (results.length > 0) {
-        setPosition([
-          Number(results[0].lat),
-          Number(results[0].lon),
-        ]);
-      } else {
-        alert("Location not found. Try another search.");
+      if (!results.length) {
+        throw new Error("Location not found. Try another search.");
       }
-    } catch {
-      alert("Unable to search for this location. Please try again.");
+
+      setPosition([
+        Number(results[0].lat),
+        Number(results[0].lon),
+      ]);
+    } catch (err) {
+      setError(err.message || "Unable to search for this location.");
     } finally {
       setSearching(false);
     }
@@ -291,7 +385,6 @@ function GeoMap({
           <select
             value={layer}
             onChange={(event) => setLayer(event.target.value)}
-            aria-label="Map layer"
           >
             {Object.entries(MAP_LAYERS).map(([key, item]) => (
               <option key={key} value={key}>
@@ -302,8 +395,14 @@ function GeoMap({
         </div>
 
         <div className="map-toolbar-actions">
-          <button type="button" className="text-button" onClick={() => setPosition(DEFAULT_CENTER)}>Reset view</button>
-          <StatusBadge type="success">Map tiles available</StatusBadge>
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => setPosition(DEFAULT_CENTER)}
+          >
+            Reset view
+          </button>
+          <StatusBadge type="success">Interactive map</StatusBadge>
         </div>
       </div>
 
@@ -318,11 +417,13 @@ function GeoMap({
         </button>
       </form>
 
+      <Notice message={error} type="error" />
+
       <div className="map-visual">
         <MapContainer
           center={position}
           zoom={12}
-          scrollWheelZoom={true}
+          scrollWheelZoom
           style={{ height: "100%", width: "100%" }}
         >
           <TileLayer
@@ -330,20 +431,18 @@ function GeoMap({
             url={currentLayer.url}
           />
 
-          <MapController position={position} zoom={12} />
+          <MapController position={position} />
 
           <Marker
             position={position}
             icon={orangeMarker}
+            draggable
             eventHandlers={{
               dragend: (event) => {
-                setPosition([
-                  event.target.getLatLng().lat,
-                  event.target.getLatLng().lng,
-                ]);
+                const point = event.target.getLatLng();
+                setPosition([point.lat, point.lng]);
               },
             }}
-            draggable={true}
           >
             <Popup>
               <strong>Selected monitoring location</strong>
@@ -352,25 +451,31 @@ function GeoMap({
             </Popup>
           </Marker>
         </MapContainer>
-
-        <div className="map-legend">
-          <strong>MAP KEY</strong>
-          <span><i className="legend-marker" /> Selected location</span>
-          <span><i className="legend-coverage" /> Imagery coverage</span>
-        </div>
       </div>
 
       <div className="map-footer">
-        <span><small>LATITUDE</small><strong>{position[0].toFixed(5)}</strong></span>
-        <span><small>LONGITUDE</small><strong>{position[1].toFixed(5)}</strong></span>
-        <span><small>BASE LAYER</small><strong>{currentLayer.name}</strong></span>
-        <span className="map-footer-hint">Drag the marker to update the selected point</span>
+        <span>
+          <small>LATITUDE</small>
+          <strong>{position[0].toFixed(5)}</strong>
+        </span>
+        <span>
+          <small>LONGITUDE</small>
+          <strong>{position[1].toFixed(5)}</strong>
+        </span>
+        <span>
+          <small>BASE LAYER</small>
+          <strong>{currentLayer.name}</strong>
+        </span>
+        <span className="map-footer-hint">
+          Drag marker to update location
+        </span>
       </div>
     </div>
   );
 }
+
 // ==========================================
-// DASHBOARD PAGE
+// DASHBOARD
 // ==========================================
 
 function Dashboard({
@@ -379,6 +484,7 @@ function Dashboard({
   layer,
   setLayer,
   navigate,
+  results,
 }) {
   return (
     <>
@@ -387,56 +493,56 @@ function Dashboard({
           <div className="welcome-label">GEOGUARD WORKSPACE</div>
           <h1>Earth Intelligence Center</h1>
           <p>
-            Monitor satellite imagery, explore geographical areas,
-            and assess environmental risks.
+            Explore satellite imagery, classify land use, and monitor
+            geographical changes using AI-powered analysis.
           </p>
           <div className="welcome-tags">
             <span>Earth observation</span>
-            <span>Environmental monitoring</span>
+            <span>AI-powered geospatial analysis</span>
           </div>
         </div>
 
         <div className="welcome-status">
-          <StatusBadge type="success">Demo environment</StatusBadge>
-          <span>Geospatial intelligence workspace</span>
+          <StatusBadge type="success">Backend integrated</StatusBadge>
+          <span>Gemini + LangGraph Coordinator</span>
         </div>
       </div>
 
       <div className="overview-stats">
         <MetricCard
           icon="⌖"
-          label="Monitored areas"
-          value="48"
-          detail="Demo workspace figure"
+          label="Selected latitude"
+          value={position[0].toFixed(3)}
+          detail="Current map location"
           tone="orange"
         />
         <MetricCard
-          icon="!"
-          label="Active alerts"
-          value="12"
-          detail="Demo alert count"
-          tone="warning"
-        />
-        <MetricCard
           icon="◈"
-          label="Data sources"
-          value="04"
-          detail="Imagery providers"
+          label="Selected longitude"
+          value={position[1].toFixed(3)}
+          detail="Current map location"
           tone="teal"
         />
         <MetricCard
-          icon="▤"
-          label="Reports"
-          value="126"
-          detail="Demo report count"
-          tone="blue"
+          icon="▦"
+          label="Land-use analyses"
+          value={results.landUse ? "1" : "0"}
+          detail="Completed in this session"
+          tone="green"
+        />
+        <MetricCard
+          icon="▣"
+          label="Change analyses"
+          value={results.change ? "1" : "0"}
+          detail="Completed in this session"
+          tone="orange"
         />
       </div>
 
       <SectionHeading
         eyebrow="MONITORING CONSOLE"
         title="Area of interest"
-        description="Explore satellite imagery and select a geographical location."
+        description="Select a geographical area for satellite imagery search and analysis."
       />
 
       <div className="dashboard-grid">
@@ -451,707 +557,1308 @@ function Dashboard({
 
         <div className="dashboard-side-column">
           <Panel
-            title="Flood overview"
-            subtitle="Environmental assessment status"
-            action={<StatusBadge>Demo mode</StatusBadge>}
+            title="AI analysis status"
+            subtitle="Latest completed operations"
           >
-            <div className="assessment-empty">
-              <div className="empty-circle">—</div>
-              <div>
-                <strong>Awaiting assessment</strong>
-                <p>
-                  Connect an analysis model to calculate flood
-                  extent and impact indicators.
-                </p>
-              </div>
-            </div>
-
             <div className="assessment-list">
-              <div><span>Flooded area</span><strong>Not assessed</strong></div>
-              <div><span>Population impact</span><strong>Not assessed</strong></div>
-              <div><span>Risk classification</span><strong>Not assessed</strong></div>
-            </div>
-
-            <button
-              className="primary-button full-button"
-              onClick={() => navigate("flood")}
-            >
-              Open flood assessment →
-            </button>
-          </Panel>
-
-          <Panel title="Quick actions" subtitle="Common workflows">
-            <div className="quick-action" onClick={() => navigate("satellite")}>
-              <span className="quick-action-icon">◈</span>
               <div>
-                <strong>Analyse imagery</strong>
-                <small>Upload and configure satellite data</small>
+                <span>Land-use classification</span>
+                <StatusBadge type={results.landUse ? "success" : "neutral"}>
+                  {results.landUse ? "Completed" : "Not run"}
+                </StatusBadge>
               </div>
-              <span>→</span>
-            </div>
-
-            <div className="quick-action" onClick={() => navigate("change")}>
-              <span className="quick-action-icon purple">▣</span>
               <div>
-                <strong>Compare images</strong>
-                <small>Explore before and after imagery</small>
+                <span>Satellite search</span>
+                <StatusBadge type={results.satellite ? "success" : "neutral"}>
+                  {results.satellite ? "Completed" : "Not run"}
+                </StatusBadge>
               </div>
-              <span>→</span>
-            </div>
-
-            <div className="quick-action" onClick={() => navigate("reports")}>
-              <span className="quick-action-icon green">▤</span>
               <div>
-                <strong>Generate report</strong>
-                <small>Export a monitoring summary</small>
+                <span>Change detection</span>
+                <StatusBadge type={results.change ? "success" : "neutral"}>
+                  {results.change ? "Completed" : "Not run"}
+                </StatusBadge>
               </div>
-              <span>→</span>
             </div>
           </Panel>
-        </div>
-      </div>
-    </>
-  );
-}
 
-// ==========================================
-// SATELLITE ANALYSIS PAGE
-// ==========================================
-
-function SatelliteAnalysis() {
-  const [image, setImage] = useState(null);
-  const [analysisType, setAnalysisType] = useState("land-cover");
-  const [resolution, setResolution] = useState("standard");
-  const [message, setMessage] = useState("");
-  const [submitted, setSubmitted] = useState(false);
-
-  function startAnalysis() {
-    if (!image) {
-      setMessage("Please upload a satellite image first.");
-      setSubmitted(false);
-      return;
-    }
-    setSubmitted(true);
-    setMessage("Your input is ready. Connect the GeoGuard analysis API to run the selected model and return real results.");
-  }
-
-  return (
-    <>
-      <SectionHeading
-        eyebrow="IMAGERY INTELLIGENCE / PROCESSING WORKSPACE"
-        title="Satellite analysis"
-        description="Prepare imagery, select an analysis objective, and review the processing requirements before running a model."
-        action={<StatusBadge type="warning">Model integration required</StatusBadge>}
-      />
-      <WorkflowSteps steps={["Upload imagery", "Configure analysis", "Run model", "Review output"]} active={image ? 1 : 0} />
-
-      <div className="analysis-layout">
-        <div className="analysis-main-column">
-          <Panel title="01 · Input imagery" subtitle="Upload a satellite image for the selected workflow">
-            <FileUpload
-              title="Drop satellite imagery here"
-              description="Choose a JPG, JPEG, or PNG image from your computer."
-              onFile={(file) => { setImage(file); setMessage(""); setSubmitted(false); }}
-            />
-            {image && (
-              <div className="selected-file-row">
-                <span className="selected-file-icon">▧</span>
-                <div><strong>{image.name}</strong><small>{(image.size / 1024 / 1024).toFixed(2)} MB · Image selected</small></div>
-                <StatusBadge type="success">Ready</StatusBadge>
-              </div>
-            )}
-            <div className="input-guidance"><strong>Input guidance</strong><span>Use clear, georeferenced imagery where possible. The actual model may require specific bands, dimensions, or file formats.</span></div>
-          </Panel>
-
-          <Panel title="02 · Analysis configuration" subtitle="Choose the task that best matches your monitoring objective">
-            <div className="analysis-type-grid">
-              {[
-                { id: "land-cover", icon: "▦", title: "Land cover", text: "Classify land surface types" },
-                { id: "water", icon: "≈", title: "Water bodies", text: "Identify rivers, lakes, and water" },
-                { id: "vegetation", icon: "❋", title: "Vegetation", text: "Inspect vegetation coverage" },
-                { id: "flood", icon: "⌁", title: "Flood extent", text: "Prepare flood-area mapping" },
-              ].map((item) => (
-                <button type="button" key={item.id} className={`analysis-type-card ${analysisType === item.id ? "selected" : ""}`} onClick={() => { setAnalysisType(item.id); setSubmitted(false); }}>
-                  <span>{item.icon}</span><strong>{item.title}</strong><small>{item.text}</small>
-                </button>
-              ))}
-            </div>
-            <div className="form-grid-two">
-              <label className="form-field"><span>Processing profile</span><select className="form-control" value={resolution} onChange={(e) => setResolution(e.target.value)}><option value="standard">Standard review</option><option value="high">High-detail review</option><option value="fast">Fast preview (if supported)</option></select></label>
-              <label className="form-field"><span>Output preference</span><select className="form-control" defaultValue="map"><option value="map">Map and summary</option><option value="mask">Classification mask</option><option value="both">Both outputs</option></select></label>
-            </div>
-            <div className="configuration-note"><strong>Before processing</strong><p>Confirm that the selected image matches the input requirements of your connected model. This screen currently prepares the request; it does not perform remote sensing inference by itself.</p></div>
-            <button className="primary-button full-button" onClick={startAnalysis}>Prepare analysis request <span>→</span></button>
-            {message && <p className={`notice-message ${submitted ? "notice-info" : ""}`}>{message}</p>}
-          </Panel>
-        </div>
-
-        <aside className="analysis-side-column">
-          <Panel title="Input preview" subtitle="Local image preview">
-            <ImagePreview file={image} label="Satellite image" emptyText="Waiting for imagery" />
-          </Panel>
-          <Panel title="Workflow status" subtitle="Current request readiness">
-            <div className="status-list">
-              <div><span>Image selected</span><StatusBadge type={image ? "success" : "warning"}>{image ? "Ready" : "Pending"}</StatusBadge></div>
-              <div><span>Analysis type</span><strong>{analysisType.replace("-", " ")}</strong></div>
-              <div><span>Processing profile</span><strong>{resolution === "high" ? "High detail" : resolution === "standard" ? "Standard" : "Fast preview"}</strong></div>
-              <div><span>Model service</span><StatusBadge type="warning">Not connected</StatusBadge></div>
-            </div>
-          </Panel>
-          <div className="help-card"><span>i</span><div><strong>What happens next?</strong><p>When the backend is connected, this page can send the image and configuration to the model, then display its map, metrics, and downloadable outputs.</p></div></div>
-        </aside>
-      </div>
-
-      <Panel title="03 · Analysis output" subtitle="Model results will be displayed here after backend integration">
-        <div className="results-placeholder"><div className="results-placeholder-icon">◈</div><div><strong>{submitted ? "Request prepared — awaiting model response" : "No analysis has been run"}</strong><p>{submitted ? "The frontend has validated that an image is selected. No classification or measurement has been generated." : "Upload an image and configure the analysis to prepare a request. Actual land-cover classes, masks, and measurements require a connected model."}</p></div><StatusBadge type="warning">No inference yet</StatusBadge></div>
-      </Panel>
-    </>
-  );
-}
-// ==========================================
-// FLOOD ASSESSMENT PAGE
-// ==========================================
-
-function FloodAssessment() {
-  const [image, setImage] = useState(null);
-  const [region, setRegion] = useState("Dhaka");
-  const [eventDate, setEventDate] = useState("");
-  const [scenario, setScenario] = useState("inundation");
-  const [message, setMessage] = useState("");
-  const [prepared, setPrepared] = useState(false);
-
-  function assessFlood() {
-    if (!image) {
-      setMessage("Upload a satellite image before preparing the assessment.");
-      setPrepared(false);
-      return;
-    }
-
-    if (!region.trim()) {
-      setMessage("Enter the affected region name.");
-      setPrepared(false);
-      return;
-    }
-
-    setPrepared(true);
-    setMessage(
-      "Assessment inputs are ready. A flood-detection model and supporting geospatial data are required to calculate real flood extent and impact."
-    );
-  }
-
-  return (
-    <>
-      <SectionHeading
-        eyebrow="DISASTER INTELLIGENCE / HYDROLOGICAL MONITORING"
-        title="Flood assessment"
-        description="Prepare a flood-monitoring case with imagery, event details, and an area of interest."
-        action={<StatusBadge type="warning">Awaiting model</StatusBadge>}
-      />
-
-      <div className="flood-intro-strip">
-        <div className="flood-intro-icon">≈</div>
-        <div>
-          <strong>Flood monitoring workspace</strong>
-          <p>
-            Use this workflow to organise an event assessment. Flood extent,
-            depth, severity, and population impact are not calculated until a
-            validated model and required datasets are connected.
-          </p>
-        </div>
-      </div>
-
-      <div className="analysis-layout">
-        <div className="analysis-main-column">
-          <Panel
-            title="Assessment setup"
-            subtitle="Define the event and provide satellite imagery"
-          >
-            <WorkflowSteps
-              steps={[
-                "Define event",
-                "Add imagery",
-                "Prepare assessment",
-                "View results",
-              ]}
-              active={prepared ? 2 : image ? 1 : 0}
-            />
-
-            <div className="form-grid-two">
-              <label className="form-field">
-                <span>Area / region name</span>
-                <input
-                  className="form-control"
-                  value={region}
-                  onChange={(e) => {
-                    setRegion(e.target.value);
-                    setPrepared(false);
-                  }}
-                  placeholder="e.g. Dhaka, Bangladesh"
-                />
-              </label>
-
-              <label className="form-field">
-                <span>Event observation date</span>
-                <input
-                  className="form-control"
-                  type="date"
-                  value={eventDate}
-                  onChange={(e) => {
-                    setEventDate(e.target.value);
-                    setPrepared(false);
-                  }}
-                />
-              </label>
-            </div>
-
-            <label className="form-field">
-              <span>Assessment focus</span>
-              <select
-                className="form-control"
-                value={scenario}
-                onChange={(e) => setScenario(e.target.value)}
+          <Panel title="Quick actions" subtitle="Start an analysis">
+            {[
+              ["◈", "Search satellite imagery", "Find Sentinel-2 scenes", "satellite"],
+              ["▦", "Classify land use", "Run the EuroSAT model", "satellite"],
+              ["▣", "Compare satellite images", "Run change detection", "change"],
+              ["▤", "Generate report", "Export analysis information", "reports"],
+            ].map(([icon, title, detail, page]) => (
+              <button
+                type="button"
+                className="quick-action"
+                key={title}
+                onClick={() => navigate(page)}
               >
-                <option value="inundation">Flooded-area delineation</option>
-                <option value="exposure">Exposure screening</option>
-                <option value="change">Before / after water change</option>
-              </select>
-            </label>
-
-            <div className="upload-section-label">
-              <strong>Satellite input</strong>
-              <small>Upload a scene covering the selected region</small>
-            </div>
-
-            <FileUpload
-              title="Upload flood-monitoring imagery"
-              description="JPG, JPEG, or PNG image"
-              onFile={(file) => {
-                setImage(file);
-                setMessage("");
-                setPrepared(false);
-              }}
-            />
-
-            {image && (
-              <div className="selected-file-row">
-                <span className="selected-file-icon">▧</span>
-                <div>
-                  <strong>{image.name}</strong>
-                  <small>
-                    {(image.size / 1024 / 1024).toFixed(2)} MB · Selected input
-                  </small>
-                </div>
-                <StatusBadge type="success">Added</StatusBadge>
-              </div>
-            )}
-
-            <button
-              className="primary-button full-button"
-              onClick={assessFlood}
-            >
-              Prepare flood assessment <span>→</span>
-            </button>
-
-            {message && (
-              <p className={`notice-message ${prepared ? "notice-info" : ""}`}>
-                {message}
-              </p>
-            )}
+                <span className="quick-action-icon">{icon}</span>
+                <span>
+                  <strong>{title}</strong>
+                  <small>{detail}</small>
+                </span>
+                <span>→</span>
+              </button>
+            ))}
           </Panel>
+        </div>
+      </div>
+    </>
+  );
+}
 
-          <Panel
-            title="Assessment output"
-            subtitle="Expected indicators once the flood model is connected"
-          >
-            <div className="info-tile-grid three">
-              <InfoTile
-                label="Flood extent"
-                value="— km²"
-                detail="Not calculated"
-              />
-              <InfoTile
-                label="Affected assets"
-                value="—"
-                detail="Not calculated"
-              />
-              <InfoTile
-                label="Risk level"
-                value="Pending"
-                detail="No model output"
-                tone="warning"
-              />
-            </div>
+// ==========================================
+// SATELLITE SEARCH
+// ==========================================
 
-            <div className="results-placeholder compact">
-              <div className="results-placeholder-icon">⌁</div>
+function SatelliteSearch({ position, onResult }) {
+  const [startDate, setStartDate] = useState("2025-01-01");
+  const [endDate, setEndDate] = useState("2025-12-31");
+  const [cloudCover, setCloudCover] = useState(20);
+  const [limit, setLimit] = useState(10);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [data, setData] = useState(null);
+
+  async function searchSatellite(event) {
+    event.preventDefault();
+    setError("");
+    setData(null);
+
+    if (startDate > endDate) {
+      setError("The start date must be before the end date.");
+      return;
+    }
+
+    const lat = position[0];
+    const lon = position[1];
+    const radius = 0.05;
+
+    const payload = {
+      bbox: [
+        Math.max(-180, lon - radius),
+        Math.max(-90, lat - radius),
+        Math.min(180, lon + radius),
+        Math.min(90, lat + radius),
+      ],
+      start_date: startDate,
+      end_date: endDate,
+      max_cloud_cover: Number(cloudCover),
+      limit: Number(limit),
+    };
+
+    setLoading(true);
+
+    try {
+      const response = await apiRequest(
+        `${API_URL}/coordinator/search-satellite`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const result = await response.json();
+
+      setData(result);
+      onResult?.(result);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const satelliteData =
+    data?.satellite_images
+      ? data
+      : data?.result?.satellite_images
+        ? data.result
+        : data?.satellite_results
+          ? data
+          : data?.result?.satellite_results
+            ? data.result
+            : data?.result || data;
+
+  const scenes =
+    satelliteData?.satellite_images ||
+    satelliteData?.features ||
+    satelliteData?.results ||
+    satelliteData?.items ||
+    [];
+
+  return (
+    <Panel
+      title="Sentinel-2 imagery search"
+      subtitle="Search the Copernicus satellite catalogue around your selected map location"
+    >
+      <form onSubmit={searchSatellite}>
+        <div className="form-grid-two">
+          <label className="form-field">
+            <span>Start date</span>
+            <input
+              className="form-control"
+              type="date"
+              value={startDate}
+              onChange={(event) => setStartDate(event.target.value)}
+              required
+            />
+          </label>
+
+          <label className="form-field">
+            <span>End date</span>
+            <input
+              className="form-control"
+              type="date"
+              value={endDate}
+              onChange={(event) => setEndDate(event.target.value)}
+              required
+            />
+          </label>
+
+          <label className="form-field">
+            <span>Maximum cloud cover (%)</span>
+            <input
+              className="form-control"
+              type="number"
+              min="0"
+              max="100"
+              value={cloudCover}
+              onChange={(event) => setCloudCover(event.target.value)}
+            />
+          </label>
+
+          <label className="form-field">
+            <span>Maximum results</span>
+            <select
+              className="form-control"
+              value={limit}
+              onChange={(event) => setLimit(event.target.value)}
+            >
+              <option value="5">5 scenes</option>
+              <option value="10">10 scenes</option>
+              <option value="20">20 scenes</option>
+              <option value="50">50 scenes</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="input-guidance">
+          <strong>Search area</strong>
+          <span>
+            Latitude: {position[0].toFixed(5)} · Longitude:{" "}
+            {position[1].toFixed(5)}. Move the marker on the map to change
+            the search area.
+          </span>
+        </div>
+
+        <button className="primary-button" disabled={loading}>
+          {loading ? "Searching Sentinel-2..." : "Search satellite imagery →"}
+        </button>
+      </form>
+
+      <Notice message={error} type="error" />
+
+      {data && (
+        <div className="analysis-result">
+          <StatusBadge type="success">Search completed</StatusBadge>
+          <h3>Satellite search response</h3>
+          <p>
+            The Satellite Data Agent returned catalogue information.
+            This search retrieves metadata; it does not download satellite images.
+          </p>
+
+          {scenes.length > 0 && (
+            <p>
+              Returned scene records: <strong>{scenes.length}</strong>
+            </p>
+          )}
+
+          <pre className="report-preview">
+            {JSON.stringify(satelliteData, null, 2)}
+          </pre>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ==========================================
+// LAND-USE CLASSIFICATION
+// ==========================================
+
+function LandUseAnalysis({ onResult }) {
+  const [file, setFile] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState(null);
+
+  async function classifyImage() {
+    if (!file) {
+      setError("Please select a satellite image first.");
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+    setResult(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      const response = await apiRequest(
+        `${API_URL}/coordinator/analyze-land-use`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const data = await response.json();
+
+      setResult(data);
+      onResult?.(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="analysis-layout">
+      <div className="analysis-main-column">
+        <Panel
+          title="Land-use classification"
+          subtitle="Upload an image and run the trained EuroSAT classification model"
+          action={<StatusBadge type="success">Model connected</StatusBadge>}
+        >
+          <WorkflowSteps
+            steps={["Upload image", "Run model", "Review prediction"]}
+            active={result ? 2 : file ? 1 : 0}
+          />
+
+          <FileUpload
+            title="Upload satellite image"
+            description="Choose a JPG, PNG, WEBP, or TIFF image."
+            accept=".jpg,.jpeg,.png,.webp,.tif,.tiff"
+            onFile={(selected) => {
+              setFile(selected);
+              setResult(null);
+              setError("");
+            }}
+          />
+
+          {file && (
+            <div className="selected-file-row">
+              <span className="selected-file-icon">▧</span>
               <div>
-                <strong>
-                  {prepared
-                    ? "Assessment prepared"
-                    : "No flood assessment available"}
-                </strong>
+                <strong>{file.name}</strong>
+                <small>{formatBytes(file.size)}</small>
+              </div>
+              <StatusBadge type="success">Ready</StatusBadge>
+            </div>
+          )}
+
+          <div className="input-guidance">
+            <strong>Model information</strong>
+            <span>
+              The current model performs image-level land-use classification.
+              It predicts a dominant class for the uploaded image; it does
+              not create a pixel-level segmentation map.
+            </span>
+          </div>
+
+          <LoadingButton loading={loading} onClick={classifyImage}>
+            Run land-use classification →
+          </LoadingButton>
+
+          <Notice message={error} type="error" />
+        </Panel>
+
+        <Panel
+          title="Classification output"
+          subtitle="Prediction returned by the Land-use Classification Agent"
+        >
+          {!result ? (
+            <div className="results-placeholder">
+              <div className="results-placeholder-icon">◈</div>
+              <div>
+                <strong>No classification result yet</strong>
                 <p>
-                  {prepared
-                    ? `Inputs for ${region} have been prepared. The system has not generated a flood map or risk score.`
-                    : "After model integration, this area can show a flood mask, affected-area statistics, and a risk summary."}
+                  Upload a satellite image and run the model to see
+                  the predicted land-use class.
                 </p>
               </div>
             </div>
-          </Panel>
-        </div>
-
-        <aside className="analysis-side-column">
-          <Panel title="Imagery preview" subtitle="Uploaded source image">
-            <ImagePreview
-              file={image}
-              label="Flood input"
-              emptyText="No flood image yet"
-            />
-          </Panel>
-
-          <Panel
-            title="Readiness checklist"
-            subtitle="Inputs required for a reliable assessment"
-          >
-            <div className="checklist-list">
-              <div className={region.trim() ? "checked" : ""}>
-                <span>{region.trim() ? "✓" : "1"}</span>
-                <div>
-                  <strong>Area identified</strong>
-                  <small>{region.trim() ? region : "Enter a region"}</small>
-                </div>
-              </div>
-
-              <div className={image ? "checked" : ""}>
-                <span>{image ? "✓" : "2"}</span>
-                <div>
-                  <strong>Satellite imagery</strong>
-                  <small>{image ? "Image selected" : "Upload an image"}</small>
-                </div>
-              </div>
-
-              <div className={eventDate ? "checked" : ""}>
-                <span>{eventDate ? "✓" : "3"}</span>
-                <div>
-                  <strong>Event date</strong>
-                  <small>{eventDate || "Optional event date"}</small>
-                </div>
-              </div>
-
-              <div>
-                <span>4</span>
-                <div>
-                  <strong>Flood model</strong>
-                  <small>Backend integration required</small>
-                </div>
-              </div>
+          ) : (
+            <div className="analysis-result">
+              <StatusBadge type="success">Inference completed</StatusBadge>
+              <h3>Model response</h3>
+              <pre className="report-preview">
+                {JSON.stringify(result, null, 2)}
+              </pre>
+              <button
+                className="secondary-button"
+                onClick={() =>
+                  downloadBlob(
+                    new Blob([JSON.stringify(result, null, 2)], {
+                      type: "application/json",
+                    }),
+                    "GeoGuard_LandUse_Result.json"
+                  )
+                }
+              >
+                Download prediction JSON ↓
+              </button>
             </div>
-          </Panel>
+          )}
+        </Panel>
+      </div>
 
-          <div className="help-card">
-            <span>!</span>
+      <aside className="analysis-side-column">
+        <Panel title="Image preview" subtitle="Selected input image">
+          <ImagePreview file={file} label="Satellite input" />
+        </Panel>
+
+        <Panel title="Model status" subtitle="Land-use agent">
+          <div className="status-list">
             <div>
-              <strong>Interpret results carefully</strong>
-              <p>
-                Satellite-based flood mapping can be affected by clouds,
-                image timing, resolution, and built-up surfaces. Do not use
-                placeholder values as emergency guidance.
-              </p>
+              <span>Coordinator</span>
+              <StatusBadge type="success">Connected</StatusBadge>
+            </div>
+            <div>
+              <span>EuroSAT model</span>
+              <StatusBadge type="success">Configured</StatusBadge>
+            </div>
+            <div>
+              <span>Image selected</span>
+              <StatusBadge type={file ? "success" : "warning"}>
+                {file ? "Ready" : "Pending"}
+              </StatusBadge>
+            </div>
+            <div>
+              <span>Prediction</span>
+              <StatusBadge type={result ? "success" : "neutral"}>
+                {result ? "Available" : "Waiting"}
+              </StatusBadge>
             </div>
           </div>
-        </aside>
+        </Panel>
+      </aside>
+    </div>
+  );
+}
+
+// ==========================================
+// SATELLITE WORKSPACE
+// ==========================================
+
+function SatelliteAnalysis({
+  position,
+  onSatelliteResult,
+  onLandUseResult,
+}) {
+  const [tab, setTab] = useState("search");
+
+  return (
+    <>
+      <SectionHeading
+        eyebrow="SATELLITE INTELLIGENCE"
+        title="Satellite analysis"
+        description="Search historical Sentinel-2 imagery or classify an uploaded satellite image."
+        action={<StatusBadge type="success">Backend connected</StatusBadge>}
+      />
+
+      <div className="analysis-type-grid">
+        <button
+          className={`analysis-type-card ${tab === "search" ? "selected" : ""}`}
+          onClick={() => setTab("search")}
+        >
+          <span>◈</span>
+          <strong>Satellite search</strong>
+          <small>Find imagery by location and date</small>
+        </button>
+
+        <button
+          className={`analysis-type-card ${tab === "landuse" ? "selected" : ""}`}
+          onClick={() => setTab("landuse")}
+        >
+          <span>▦</span>
+          <strong>Land-use classification</strong>
+          <small>Run the trained EuroSAT model</small>
+        </button>
       </div>
+
+      {tab === "search" ? (
+        <SatelliteSearch
+          position={position}
+          onResult={onSatelliteResult}
+        />
+      ) : (
+        <LandUseAnalysis onResult={onLandUseResult} />
+      )}
     </>
   );
 }
 
 // ==========================================
-// CHANGE DETECTION PAGE
+// CHANGE DETECTION
 // ==========================================
 
-function ChangeDetection() {
+function ChangeDetection({ onResult }) {
   const [before, setBefore] = useState(null);
   const [after, setAfter] = useState(null);
-  const [beforeDate, setBeforeDate] = useState("");
-  const [afterDate, setAfterDate] = useState("");
-  const [message, setMessage] = useState("");
-  const [prepared, setPrepared] = useState(false);
-  const [split, setSplit] = useState(50);
+  const [threshold, setThreshold] = useState(0.5);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [resultUrl, setResultUrl] = useState("");
+  const [resultHeaders, setResultHeaders] = useState({});
 
-  function compareImages() {
+  useEffect(() => {
+    return () => {
+      if (resultUrl) URL.revokeObjectURL(resultUrl);
+    };
+  }, [resultUrl]);
+
+  async function runChangeDetection() {
+    setError("");
+    setResultHeaders({});
+
     if (!before || !after) {
-      setMessage(
-        "Upload both the earlier and later images before preparing a comparison."
-      );
-      setPrepared(false);
+      setError("Please upload both GeoTIFF images.");
+      return;
+    }
+
+    if (before.name === after.name) {
+      setError("Please select two different image files.");
       return;
     }
 
     if (
-      beforeDate &&
-      afterDate &&
-      new Date(afterDate) < new Date(beforeDate)
+      !before.name.toLowerCase().endsWith(".tif") &&
+      !before.name.toLowerCase().endsWith(".tiff")
     ) {
-      setMessage(
-        "The after-image date must be later than or equal to the before-image date."
-      );
-      setPrepared(false);
+      setError("The earlier image must be a GeoTIFF file.");
       return;
     }
 
-    setPrepared(true);
-    setMessage(
-      "Both images are selected and ready. A change-detection model is needed to align the scenes and calculate actual land-cover changes."
-    );
+    if (
+      !after.name.toLowerCase().endsWith(".tif") &&
+      !after.name.toLowerCase().endsWith(".tiff")
+    ) {
+      setError("The later image must be a GeoTIFF file.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("date1", before);
+      formData.append("date2", after);
+      formData.append("threshold", String(threshold));
+
+      const response = await apiRequest(
+        `${API_URL}/coordinator/analyze-change`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const blob = await response.blob();
+
+      if (!blob.type.includes("image")) {
+        throw new Error("The change detection service did not return an image.");
+      }
+
+      const url = URL.createObjectURL(blob);
+      setResultUrl(url);
+
+      const headers = {};
+      response.headers.forEach((value, key) => {
+        if (key.toLowerCase().startsWith("x-")) {
+          headers[key] = value;
+        }
+      });
+
+      setResultHeaders(headers);
+
+      onResult?.({
+        filename: "GeoGuard_Change_Detection_Mask.png",
+        headers,
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
     <>
       <SectionHeading
-        eyebrow="TEMPORAL ANALYSIS / LAND-SURFACE CHANGE"
+        eyebrow="TEMPORAL SATELLITE ANALYSIS"
         title="Change detection"
-        description="Compare two satellite scenes to prepare a temporal change-analysis request."
-        action={<StatusBadge type="warning">Analysis model required</StatusBadge>}
+        description="Compare two Sentinel-2 GeoTIFF scenes and generate a pixel-level change mask."
+        action={<StatusBadge type="success">Model connected</StatusBadge>}
       />
 
       <WorkflowSteps
-        steps={[
-          "Earlier scene",
-          "Later scene",
-          "Compare inputs",
-          "Inspect change map",
-        ]}
-        active={prepared ? 2 : before && after ? 1 : before || after ? 1 : 0}
+        steps={["Earlier scene", "Later scene", "Run model", "Inspect output"]}
+        active={resultUrl ? 3 : before && after ? 2 : before || after ? 1 : 0}
       />
 
       <div className="change-upload-grid">
         <Panel
           title="01 · Earlier image"
-          subtitle="Baseline / before observation"
+          subtitle="Baseline GeoTIFF observation"
         >
           <FileUpload
-            title="Upload earlier image"
-            description="Select the baseline satellite scene."
+            title="Upload earlier GeoTIFF"
+            description="Select the earlier 13-band .tif or .tiff file."
+            accept=".tif,.tiff"
             onFile={(file) => {
               setBefore(file);
-              setMessage("");
-              setPrepared(false);
+              setResultUrl("");
+              setResultHeaders({});
+              setError("");
             }}
           />
-
-          <label className="form-field date-field">
-            <span>Observation date</span>
-            <input
-              className="form-control"
-              type="date"
-              value={beforeDate}
-              onChange={(e) => {
-                setBeforeDate(e.target.value);
-                setPrepared(false);
-              }}
-            />
-          </label>
-
           <ImagePreview
             file={before}
-            label="Before scene"
-            emptyText="Earlier scene preview"
+            label="Earlier scene"
+            emptyText="No earlier scene"
           />
         </Panel>
 
         <Panel
           title="02 · Later image"
-          subtitle="Recent / after observation"
+          subtitle="Recent GeoTIFF observation"
         >
           <FileUpload
-            title="Upload later image"
-            description="Select the later satellite scene."
+            title="Upload later GeoTIFF"
+            description="Select the later 13-band .tif or .tiff file."
+            accept=".tif,.tiff"
             onFile={(file) => {
               setAfter(file);
-              setMessage("");
-              setPrepared(false);
+              setResultUrl("");
+              setResultHeaders({});
+              setError("");
             }}
           />
-
-          <label className="form-field date-field">
-            <span>Observation date</span>
-            <input
-              className="form-control"
-              type="date"
-              value={afterDate}
-              onChange={(e) => {
-                setAfterDate(e.target.value);
-                setPrepared(false);
-              }}
-            />
-          </label>
-
           <ImagePreview
             file={after}
-            label="After scene"
-            emptyText="Later scene preview"
+            label="Later scene"
+            emptyText="No later scene"
           />
         </Panel>
       </div>
 
       <Panel
-        title="03 · Comparison workspace"
-        subtitle="Check the two inputs before sending them to a change-detection model"
+        title="03 · Model configuration"
+        subtitle="Configure the prediction threshold before processing"
       >
-        <div className="comparison-summary-row">
-          <div>
-            <small>BEFORE</small>
-            <strong>{before ? before.name : "No image selected"}</strong>
-            <span>{beforeDate || "Date not specified"}</span>
-          </div>
+        <label className="form-field">
+          <span>Change detection threshold: {Number(threshold).toFixed(2)}</span>
+          <input
+            type="range"
+            min="0.1"
+            max="0.9"
+            step="0.05"
+            value={threshold}
+            onChange={(event) => setThreshold(Number(event.target.value))}
+          />
+        </label>
 
-          <div className="comparison-arrow">→</div>
-
-          <div>
-            <small>AFTER</small>
-            <strong>{after ? after.name : "No image selected"}</strong>
-            <span>{afterDate || "Date not specified"}</span>
-          </div>
+        <div className="input-guidance">
+          <strong>Important input requirement</strong>
+          <span>
+            Both files must be compatible 13-band GeoTIFF scenes covering
+            the same geographical area, using the model's expected band order.
+            Ordinary JPG or PNG images are not valid inputs for this model.
+          </span>
         </div>
 
-        {before && after && (
-          <div className="comparison-slider-area">
-            <div className="comparison-slider-labels">
-              <span>Earlier image</span>
-              <span>Later image</span>
-            </div>
+        <LoadingButton loading={loading} onClick={runChangeDetection}>
+          Run change detection →
+        </LoadingButton>
 
-            <input
-              aria-label="Comparison divider position"
-              type="range"
-              min="0"
-              max="100"
-              value={split}
-              onChange={(e) => setSplit(Number(e.target.value))}
-            />
-
-            <div className="comparison-slider-caption">
-              Divider position: {split}% · Visual input review only; this is
-              not a computed change map.
-            </div>
-          </div>
-        )}
-
-        <button className="primary-button" onClick={compareImages}>
-          Prepare comparison <span>→</span>
-        </button>
-
-        {message && (
-          <p className={`notice-message ${prepared ? "notice-info" : ""}`}>
-            {message}
-          </p>
-        )}
+        <Notice message={error} type="error" />
       </Panel>
 
       <Panel
-        title="04 · Change-analysis results"
-        subtitle="No change metrics are generated in the frontend-only version"
+        title="04 · Change detection result"
+        subtitle="Output generated by the Siamese U-Net model"
       >
-        <div className="info-tile-grid three">
-          <InfoTile
-            label="Changed area"
-            value="— km²"
-            detail="Awaiting model"
-          />
-          <InfoTile
-            label="Change classes"
-            value="—"
-            detail="Awaiting model"
-          />
-          <InfoTile
-            label="Scene alignment"
-            value="Pending"
-            detail="Not processed"
-            tone="warning"
-          />
-        </div>
+        {resultUrl ? (
+          <div className="analysis-result">
+            <StatusBadge type="success">Change mask generated</StatusBadge>
+            <h3>Predicted change mask</h3>
+            <img
+              src={resultUrl}
+              alt="Change detection output mask"
+              className="change-result-image"
+            />
 
-        <div className="results-placeholder compact">
-          <div className="results-placeholder-icon">▣</div>
-          <div>
-            <strong>
-              {prepared
-                ? "Comparison request prepared"
-                : "Waiting for two input scenes"}
-            </strong>
-            <p>
-              {prepared
-                ? "The two images are selected. The frontend has not performed image registration, pixel comparison, or change classification."
-                : "Connect a change-detection model to produce a change mask, area statistics, and an interpretable summary."}
-            </p>
+            <div className="status-list">
+              {Object.entries(resultHeaders).map(([key, value]) => (
+                <div key={key}>
+                  <span>{key}</span>
+                  <strong>{value}</strong>
+                </div>
+              ))}
+            </div>
+
+            <button
+              className="primary-button"
+              onClick={() =>
+                fetch(resultUrl)
+                  .then((response) => response.blob())
+                  .then((blob) =>
+                    downloadBlob(blob, "GeoGuard_Change_Mask.png")
+                  )
+              }
+            >
+              Download change mask ↓
+            </button>
           </div>
-        </div>
+        ) : (
+          <div className="results-placeholder">
+            <div className="results-placeholder-icon">▣</div>
+            <div>
+              <strong>No change mask generated</strong>
+              <p>
+                Upload two valid GeoTIFF images and run the model
+                to see the change detection result here.
+              </p>
+            </div>
+          </div>
+        )}
       </Panel>
     </>
   );
 }
 
 // ==========================================
-// REPORTS PAGE
+// GEMINI + LANGGRAPH COORDINATOR
 // ==========================================
 
-function Reports({ position, layer }) {
-  const [reportTitle, setReportTitle] = useState(
-    "GeoGuard Monitoring Report"
+function CoordinatorAssistant({ onResult }) {
+  const [message, setMessage] = useState("");
+  const [file, setFile] = useState(null);
+  const [date1, setDate1] = useState(null);
+  const [date2, setDate2] = useState(null);
+  const [threshold, setThreshold] = useState(0.5);
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [response, setResponse] = useState(null);
+  const [resultImage, setResultImage] = useState("");
+  const [resultHeaders, setResultHeaders] = useState({});
+
+  useEffect(() => {
+    return () => {
+      if (resultImage) {
+        URL.revokeObjectURL(resultImage);
+      }
+    };
+  }, [resultImage]);
+
+  async function submitRequest(event) {
+    event.preventDefault();
+
+    if (message.trim().length < 3) {
+      setError("Please describe your geospatial task.");
+      return;
+    }
+
+    if (Boolean(date1) !== Boolean(date2)) {
+      setError(
+        "For change detection, upload both the earlier and later GeoTIFF files."
+      );
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+    setResponse(null);
+    setResultHeaders({});
+
+    if (resultImage) {
+      URL.revokeObjectURL(resultImage);
+      setResultImage("");
+    }
+
+    try {
+      const formData = new FormData();
+
+      formData.append("message", message.trim());
+      formData.append("threshold", String(threshold));
+
+      if (file) formData.append("file", file);
+      if (date1) formData.append("date1", date1);
+      if (date2) formData.append("date2", date2);
+
+      const result = await apiRequest(
+        `${API_URL}/coordinator/understand-request`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const contentType = result.headers.get("content-type") || "";
+
+      if (contentType.includes("image/")) {
+        const blob = await result.blob();
+        const imageUrl = URL.createObjectURL(blob);
+
+        setResultImage(imageUrl);
+
+        const headers = {};
+        result.headers.forEach((value, key) => {
+          if (key.toLowerCase().startsWith("x-")) {
+            headers[key] = value;
+          }
+        });
+
+        setResultHeaders(headers);
+
+        const imageResult = {
+          status: "completed",
+          task: "Change detection",
+          delegated_agent: "Change Detection Agent",
+          headers,
+          filename: "GeoGuard_Change_Detection_Mask.png",
+        };
+
+        setResponse(imageResult);
+        onResult?.({ change: imageResult });
+      } else {
+        const data = await result.json();
+
+        setResponse(data);
+
+        const detectedIntent = getCoordinatorIntent(data);
+        const specialistResult = getCoordinatorSpecialistResult(data);
+
+        if (
+          detectedIntent === "land_use" ||
+          detectedIntent === "land-use"
+        ) {
+          onResult?.({ landUse: specialistResult });
+        } else if (
+          detectedIntent === "satellite_search" ||
+          detectedIntent === "satellite"
+        ) {
+          onResult?.({ satellite: specialistResult });
+        } else if (
+          detectedIntent === "change_detection" ||
+          detectedIntent === "change"
+        ) {
+          onResult?.({ change: specialistResult });
+        }
+      }
+    } catch (err) {
+      setError(err.message || "Coordinator request failed.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function resetInputs() {
+    if (resultImage) {
+      URL.revokeObjectURL(resultImage);
+    }
+
+    setMessage("");
+    setFile(null);
+    setDate1(null);
+    setDate2(null);
+    setThreshold(0.5);
+    setResponse(null);
+    setResultImage("");
+    setResultHeaders({});
+    setError("");
+  }
+
+  const decision = getCoordinatorDecision(response);
+  const intent = getCoordinatorIntent(response);
+
+  const agentName =
+    response?.delegated_agent ||
+    response?.selected_agent ||
+    response?.routing?.selected_agent ||
+    response?.result?.delegated_agent ||
+    response?.result?.selected_agent ||
+    response?.result?.routing?.selected_agent ||
+    response?.result?.result?.routing?.selected_agent ||
+    (intent === "land_use" || intent === "land-use"
+      ? "Land-use Classification Agent"
+      : intent === "satellite_search" || intent === "satellite"
+        ? "Satellite Data Agent"
+        : intent === "change_detection" || intent === "change"
+          ? "Change Detection Agent"
+          : "Awaiting selection");
+
+  const responseMessage =
+    response?.message ||
+    response?.result?.message ||
+    response?.result?.result?.message;
+
+  const responseStatus =
+    response?.status ||
+    response?.result?.status ||
+    "Request processed";
+
+  function useExample(example) {
+    setMessage(example);
+    setError("");
+  }
+
+  return (
+    <>
+      <SectionHeading
+        eyebrow="MULTI-AGENT INTELLIGENCE"
+        title="GeoGuard AI Coordinator"
+        description="Describe a geospatial task and let Gemini + LangGraph identify and coordinate the appropriate specialist."
+        action={<StatusBadge type="success">Gemini + LangGraph</StatusBadge>}
+      />
+
+      <div className="analysis-layout">
+        <div className="analysis-main-column">
+          <Panel
+            title="Describe your task"
+            subtitle="Enter your request in natural language."
+          >
+            <form onSubmit={submitRequest}>
+              <label className="form-field">
+                <span>What would you like GeoGuard to do?</span>
+                <textarea
+                  className="form-control"
+                  rows={5}
+                  maxLength={2000}
+                  value={message}
+                  onChange={(event) => setMessage(event.target.value)}
+                  placeholder="Describe the geographical or satellite analysis you want to perform..."
+                  required
+                />
+              </label>
+
+              <div className="input-guidance">
+                <strong>Supported tasks</strong>
+                <span>
+                  Sentinel-2 imagery search, land-use classification,
+                  and satellite change detection.
+                </span>
+              </div>
+
+              <div className="coordinator-example-list">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() =>
+                    useExample(
+                      "Classify this satellite image and identify its dominant land-use category."
+                    )
+                  }
+                >
+                  Land-use example
+                </button>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() =>
+                    useExample(
+                      "Compare these two satellite images from different dates and identify geographical changes."
+                    )
+                  }
+                >
+                  Change detection example
+                </button>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() =>
+                    useExample(
+                      "Search Sentinel-2 imagery for bbox [90.30, 23.70, 90.40, 23.80] from 2025-01-01 to 2025-03-31 with maximum cloud cover of 20 percent."
+                    )
+                  }
+                >
+                  Satellite search example
+                </button>
+              </div>
+
+              <div className="divider" />
+
+              <h3>Upload required data</h3>
+              <p>
+                Attach the input files required for the task. You do not
+                need to upload files for a satellite catalogue search.
+              </p>
+
+              <label className="form-field">
+                <span>Single image — land-use classification</span>
+                <input
+                  className="form-control"
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,.tif,.tiff"
+                  onChange={(event) => {
+                    setFile(event.target.files?.[0] || null);
+                  }}
+                />
+                {file && (
+                  <small>
+                    Selected: {file.name} ({formatBytes(file.size)})
+                  </small>
+                )}
+              </label>
+
+              <div className="form-grid-two">
+                <label className="form-field">
+                  <span>Earlier GeoTIFF — change detection</span>
+                  <input
+                    className="form-control"
+                    type="file"
+                    accept=".tif,.tiff"
+                    onChange={(event) =>
+                      setDate1(event.target.files?.[0] || null)
+                    }
+                  />
+                  {date1 && <small>{date1.name}</small>}
+                </label>
+
+                <label className="form-field">
+                  <span>Later GeoTIFF — change detection</span>
+                  <input
+                    className="form-control"
+                    type="file"
+                    accept=".tif,.tiff"
+                    onChange={(event) =>
+                      setDate2(event.target.files?.[0] || null)
+                    }
+                  />
+                  {date2 && <small>{date2.name}</small>}
+                </label>
+              </div>
+
+              <label className="form-field">
+                <span>
+                  Change detection threshold: {threshold.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min="0.1"
+                  max="0.9"
+                  step="0.05"
+                  value={threshold}
+                  onChange={(event) =>
+                    setThreshold(Number(event.target.value))
+                  }
+                />
+              </label>
+
+              <div className="input-guidance">
+                <strong>Input requirements</strong>
+                <span>
+                  Satellite search: include a bounding box in the format
+                  [min_lon, min_lat, max_lon, max_lat] and start/end dates
+                  in YYYY-MM-DD format. Land-use: attach one satellite
+                  image. Change detection: attach two compatible 13-band
+                  GeoTIFFs covering the same area on different dates.
+                </span>
+              </div>
+
+              <div className="report-action-row">
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={loading}
+                >
+                  {loading ? "Coordinator processing..." : "Execute AI request →"}
+                </button>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={resetInputs}
+                  disabled={loading}
+                >
+                  Reset
+                </button>
+              </div>
+            </form>
+
+            <Notice message={error} type="error" />
+          </Panel>
+
+          <Panel
+            title="Coordinator execution result"
+            subtitle="Decision and specialist response"
+          >
+            {!response ? (
+              <div className="results-placeholder">
+                <div className="results-placeholder-icon">✳</div>
+                <div>
+                  <strong>Waiting for an AI request</strong>
+                  <p>
+                    Submit a task to see the Coordinator decision,
+                    selected specialist, and returned analysis.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="analysis-result">
+                <StatusBadge
+                  type={
+                    responseStatus === "completed" ||
+                    responseStatus === "request_processed"
+                      ? "success"
+                      : responseStatus === "awaiting_input"
+                        ? "warning"
+                        : "neutral"
+                  }
+                >
+                  {responseStatus}
+                </StatusBadge>
+
+                <h3>Selected specialist</h3>
+
+                <div className="input-guidance">
+                  <strong>{agentName}</strong>
+                  <span>
+                    Detected intent:{" "}
+                    {intent || response.task || "Not provided"}
+                  </span>
+                </div>
+
+                {decision?.explanation && (
+                  <p>{decision.explanation}</p>
+                )}
+
+                {decision?.clarification && (
+                  <Notice
+                    message={decision.clarification}
+                    type="info"
+                  />
+                )}
+
+                {responseMessage && (
+                  <Notice message={responseMessage} type="info" />
+                )}
+
+                {resultImage && (
+                  <div className="analysis-result">
+                    <h3>Generated change mask</h3>
+                    <img
+                      src={resultImage}
+                      alt="GeoGuard change detection mask"
+                      className="change-result-image"
+                    />
+
+                    {Object.keys(resultHeaders).length > 0 && (
+                      <div className="status-list">
+                        {Object.entries(resultHeaders).map(([key, value]) => (
+                          <div key={key}>
+                            <span>{key}</span>
+                            <strong>{value}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="primary-button"
+                      onClick={() =>
+                        fetch(resultImage)
+                          .then((res) => res.blob())
+                          .then((blob) =>
+                            downloadBlob(blob, "GeoGuard_Change_Mask.png")
+                          )
+                      }
+                    >
+                      Download change mask ↓
+                    </button>
+                  </div>
+                )}
+
+                <h3>Full Coordinator response</h3>
+                <pre className="report-preview">
+                  {JSON.stringify(response, null, 2)}
+                </pre>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() =>
+                    downloadBlob(
+                      new Blob([JSON.stringify(response, null, 2)], {
+                        type: "application/json",
+                      }),
+                      "GeoGuard_Coordinator_Result.json"
+                    )
+                  }
+                >
+                  Download execution report ↓
+                </button>
+              </div>
+            )}
+          </Panel>
+        </div>
+
+        <aside className="analysis-side-column">
+          <Panel
+            title="Agent architecture"
+            subtitle="Available specialist agents"
+          >
+            <div className="status-list">
+              <div>
+                <span>Gemini Coordinator</span>
+                <StatusBadge type="success">Configured</StatusBadge>
+              </div>
+              <div>
+                <span>LangGraph routing</span>
+                <StatusBadge type="success">Configured</StatusBadge>
+              </div>
+              <div>
+                <span>Satellite Data Agent</span>
+                <StatusBadge type="success">Configured</StatusBadge>
+              </div>
+              <div>
+                <span>Land-use Agent</span>
+                <StatusBadge type="success">Configured</StatusBadge>
+              </div>
+              <div>
+                <span>Change Detection Agent</span>
+                <StatusBadge type="success">Configured</StatusBadge>
+              </div>
+            </div>
+          </Panel>
+
+          <Panel
+            title="Execution workflow"
+            subtitle="How the multi-agent system works"
+          >
+            <div className="assessment-list">
+              <div>
+                <span>01. Receive user request</span>
+                <StatusBadge type="success">Step 1</StatusBadge>
+              </div>
+              <div>
+                <span>02. Understand user intent</span>
+                <StatusBadge type="success">Step 2</StatusBadge>
+              </div>
+              <div>
+                <span>03. Select specialist agent</span>
+                <StatusBadge type="success">Step 3</StatusBadge>
+              </div>
+              <div>
+                <span>04. Execute available analysis</span>
+                <StatusBadge type="success">Step 4</StatusBadge>
+              </div>
+              <div>
+                <span>05. Return result</span>
+                <StatusBadge type="success">Step 5</StatusBadge>
+              </div>
+            </div>
+          </Panel>
+
+          <Panel
+            title="How to use the Coordinator"
+            subtitle="Examples of valid requests"
+          >
+            <div className="assessment-list">
+              <div>
+                <strong>Satellite search</strong>
+                <p>
+                  Include an explicit bounding box and date range.
+                </p>
+              </div>
+              <div>
+                <strong>Land-use classification</strong>
+                <p>
+                  Attach one satellite image and describe the task.
+                </p>
+              </div>
+              <div>
+                <strong>Change detection</strong>
+                <p>
+                  Attach two compatible 13-band GeoTIFF files.
+                </p>
+              </div>
+            </div>
+          </Panel>
+
+          <Notice
+            type="info"
+            message="The Coordinator identifies the task and routes it to a specialist. The specialist must receive the required input data before it can execute the analysis."
+          />
+        </aside>
+      </div>
+    </>
   );
-  const [includeMap, setIncludeMap] = useState(true);
-  const [includeWorkflow, setIncludeWorkflow] = useState(true);
-  const [includeLimitations, setIncludeLimitations] = useState(true);
-  const [downloaded, setDownloaded] = useState(false);
+}
+
+// ==========================================
+// REPORTS
+// ==========================================
+
+function Reports({ position, layer, results }) {
+  const [title, setTitle] = useState("GeoGuard Monitoring Report");
 
   function buildReport() {
-    const sections = [];
-
-    if (includeMap) {
-      sections.push(
-        `MAP INFORMATION\nLatitude: ${position[0].toFixed(6)}\nLongitude: ${position[1].toFixed(6)}\nSelected map layer: ${MAP_LAYERS[layer].name}`
-      );
-    }
-
-    if (includeWorkflow) {
-      sections.push(
-        "WORKFLOW STATUS\nFlood assessment: Not processed\nSatellite analysis: Not processed\nChange detection: Not processed"
-      );
-    }
-
-    if (includeLimitations) {
-      sections.push(
-        "DATA AND MODEL LIMITATIONS\nThis frontend report does not contain AI-generated predictions or verified environmental measurements. Real analysis requires connected GeoGuard backend services and validated input data."
-      );
-    }
-
-    return `GEOGUARD | EARTH INTELLIGENCE
-${reportTitle}
+    return `GEOGUARD EARTH INTELLIGENCE
+${title}
 Generated: ${new Date().toLocaleString()}
-Environment: Demonstration frontend
 
-${sections.join("\n\n")}
+SELECTED LOCATION
+Latitude: ${position[0]}
+Longitude: ${position[1]}
+Map layer: ${MAP_LAYERS[layer].name}
+
+LAND-USE CLASSIFICATION
+${results.landUse ? JSON.stringify(results.landUse, null, 2) : "No completed analysis in this session."}
+
+SATELLITE SEARCH
+${results.satellite ? JSON.stringify(results.satellite, null, 2) : "No completed search in this session."}
+
+CHANGE DETECTION
+${results.change ? JSON.stringify(results.change, null, 2) : "No completed analysis in this session."}
+
+LIMITATIONS
+This report contains the results available in the current browser session.
+Model predictions should be interpreted with their validation limitations.
+Satellite search metadata does not mean the imagery has been downloaded.
 
 END OF REPORT`;
   }
 
   function downloadReport() {
-    const blob = new Blob([buildReport()], {
-      type: "text/plain;charset=utf-8",
-    });
+    downloadBlob(
+      new Blob([buildReport()], {
+        type: "text/plain;charset=utf-8",
+      }),
+      "GeoGuard_Monitoring_Report.txt"
+    );
+  }
 
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-
-    link.href = url;
-    link.download = "GeoGuard_Monitoring_Report.txt";
-
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-
-    URL.revokeObjectURL(url);
-    setDownloaded(true);
+  function downloadJson() {
+    downloadBlob(
+      new Blob([JSON.stringify(results, null, 2)], {
+        type: "application/json",
+      }),
+      "GeoGuard_Analysis_Results.json"
+    );
   }
 
   return (
@@ -1159,138 +1866,63 @@ END OF REPORT`;
       <SectionHeading
         eyebrow="MANAGEMENT / DOCUMENT CENTER"
         title="Reports & exports"
-        description="Build a monitoring summary using the current workspace information and clearly identified processing status."
+        description="Export the analysis results collected during this browser session."
         action={<StatusBadge type="success">Export available</StatusBadge>}
       />
 
-      <div className="reports-layout">
-        <div className="reports-main-column">
-          <Panel
-            title="Report configuration"
-            subtitle="Choose the information to include in your export"
+      <Panel title="Report configuration" subtitle="Prepare your report">
+        <label className="form-field">
+          <span>Report title</span>
+          <input
+            className="form-control"
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+        </label>
+
+        <div className="report-action-row">
+          <button className="primary-button" onClick={downloadReport}>
+            Download text report ↓
+          </button>
+          <button className="secondary-button" onClick={downloadJson}>
+            Download JSON results ↓
+          </button>
+          <button
+            className="secondary-button"
+            onClick={() => window.print()}
           >
-            <label className="form-field">
-              <span>Report title</span>
-              <input
-                className="form-control"
-                value={reportTitle}
-                onChange={(e) => {
-                  setReportTitle(e.target.value);
-                  setDownloaded(false);
-                }}
-              />
-            </label>
+            Print / Save as PDF
+          </button>
+        </div>
+      </Panel>
 
-            <div className="report-options">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={includeMap}
-                  onChange={(e) => setIncludeMap(e.target.checked)}
-                />
-                <span>
-                  <strong>Map information</strong>
-                  <small>Coordinates and selected basemap</small>
-                </span>
-              </label>
-
-              <label>
-                <input
-                  type="checkbox"
-                  checked={includeWorkflow}
-                  onChange={(e) => setIncludeWorkflow(e.target.checked)}
-                />
-                <span>
-                  <strong>Workflow status</strong>
-                  <small>Satellite, flood, and change-detection status</small>
-                </span>
-              </label>
-
-              <label>
-                <input
-                  type="checkbox"
-                  checked={includeLimitations}
-                  onChange={(e) => setIncludeLimitations(e.target.checked)}
-                />
-                <span>
-                  <strong>Data and model limitations</strong>
-                  <small>Clarifies which outputs have not been generated</small>
-                </span>
-              </label>
-            </div>
-
-            <div className="report-action-row">
-              <button className="primary-button" onClick={downloadReport}>
-                Download text report <span>↓</span>
-              </button>
-
-              <button
-                className="secondary-button"
-                onClick={() => window.print()}
-              >
-                Print / Save as PDF
-              </button>
-            </div>
-
-            {downloaded && (
-              <p className="notice-message notice-info">
-                Your text report has been generated.
-              </p>
-            )}
-          </Panel>
-
-          <Panel
-            title="Report preview"
-            subtitle="Preview of the report content before export"
-          >
-            <pre className="report-preview">{buildReport()}</pre>
-          </Panel>
+      <Panel
+        title="Current session results"
+        subtitle="Results are retained while this page remains open"
+      >
+        <div className="status-list">
+          <div>
+            <span>Satellite search</span>
+            <StatusBadge type={results.satellite ? "success" : "neutral"}>
+              {results.satellite ? "Available" : "Not run"}
+            </StatusBadge>
+          </div>
+          <div>
+            <span>Land-use classification</span>
+            <StatusBadge type={results.landUse ? "success" : "neutral"}>
+              {results.landUse ? "Available" : "Not run"}
+            </StatusBadge>
+          </div>
+          <div>
+            <span>Change detection</span>
+            <StatusBadge type={results.change ? "success" : "neutral"}>
+              {results.change ? "Available" : "Not run"}
+            </StatusBadge>
+          </div>
         </div>
 
-        <aside className="reports-side-column">
-          <Panel title="Workspace snapshot" subtitle="Current map context">
-            <div className="report-snapshot">
-              <div className="snapshot-icon">⌖</div>
-              <div>
-                <small>SELECTED LOCATION</small>
-                <strong>
-                  {position[0].toFixed(4)}, {position[1].toFixed(4)}
-                </strong>
-              </div>
-            </div>
-
-            <div className="status-list">
-              <div>
-                <span>Basemap</span>
-                <strong>{MAP_LAYERS[layer].name}</strong>
-              </div>
-              <div>
-                <span>Flood model</span>
-                <StatusBadge type="warning">Not connected</StatusBadge>
-              </div>
-              <div>
-                <span>Satellite model</span>
-                <StatusBadge type="warning">Not connected</StatusBadge>
-              </div>
-              <div>
-                <span>Change model</span>
-                <StatusBadge type="warning">Not connected</StatusBadge>
-              </div>
-            </div>
-          </Panel>
-
-          <div className="help-card">
-            <span>✓</span>
-            <div>
-              <strong>Transparent reporting</strong>
-              <p>
-                Exports clearly label the current demo state and avoid
-                presenting placeholder metrics as measured results.
-              </p>
-            </div>
-          </div>
-        </aside>
-      </div>
+        <pre className="report-preview">{buildReport()}</pre>
+      </Panel>
     </>
   );
 }
@@ -1304,13 +1936,19 @@ export default function App() {
   const [position, setPosition] = useState(DEFAULT_CENTER);
   const [layer, setLayer] = useState("satellite");
 
+  const [results, setResults] = useState({
+    satellite: null,
+    landUse: null,
+    change: null,
+  });
+
   const pageTitles = useMemo(
     () => ({
       dashboard: "Overview",
       map: "Map Explorer",
-      satellite: "Satellite Analysis",
-      flood: "Flood Assessment",
+      satellite: "Satellite Intelligence",
       change: "Change Detection",
+      coordinator: "AI Coordinator",
       reports: "Reports",
     }),
     []
@@ -1318,6 +1956,13 @@ export default function App() {
 
   function navigate(page) {
     setActivePage(page);
+  }
+
+  function updateResults(newResults) {
+    setResults((old) => ({
+      ...old,
+      ...newResults,
+    }));
   }
 
   function renderPage() {
@@ -1328,30 +1973,8 @@ export default function App() {
             <SectionHeading
               eyebrow="GEOGRAPHICAL EXPLORATION"
               title="Map explorer"
-              description="Search by place name or coordinates, switch basemaps, and reposition the monitoring point."
-              action={<StatusBadge type="success">Interactive map</StatusBadge>}
+              description="Search for locations and select the geographical area for satellite analysis."
             />
-
-            <div className="map-explorer-info">
-              <div>
-                <span>⌖</span>
-                <strong>Location search</strong>
-                <small>Search a place or paste latitude / longitude</small>
-              </div>
-
-              <div>
-                <span>◈</span>
-                <strong>Layer controls</strong>
-                <small>Switch between satellite, street, and terrain</small>
-              </div>
-
-              <div>
-                <span>↗</span>
-                <strong>Movable marker</strong>
-                <small>Drag the marker to update coordinates</small>
-              </div>
-            </div>
-
             <GeoMap
               position={position}
               setPosition={setPosition}
@@ -1363,16 +1986,42 @@ export default function App() {
         );
 
       case "satellite":
-        return <SatelliteAnalysis />;
-
-      case "flood":
-        return <FloodAssessment />;
+        return (
+          <SatelliteAnalysis
+            position={position}
+            onSatelliteResult={(data) =>
+              updateResults({ satellite: data })
+            }
+            onLandUseResult={(data) =>
+              updateResults({ landUse: data })
+            }
+          />
+        );
 
       case "change":
-        return <ChangeDetection />;
+        return (
+          <ChangeDetection
+            onResult={(data) =>
+              updateResults({ change: data })
+            }
+          />
+        );
+
+      case "coordinator":
+        return (
+          <CoordinatorAssistant
+            onResult={updateResults}
+          />
+        );
 
       case "reports":
-        return <Reports position={position} layer={layer} />;
+        return (
+          <Reports
+            position={position}
+            layer={layer}
+            results={results}
+          />
+        );
 
       default:
         return (
@@ -1382,6 +2031,7 @@ export default function App() {
             layer={layer}
             setLayer={setLayer}
             navigate={navigate}
+            results={results}
           />
         );
     }
@@ -1398,23 +2048,21 @@ export default function App() {
     {
       heading: "INTELLIGENCE",
       items: [
-        { id: "satellite", label: "Satellite Analysis", icon: "◈" },
-        { id: "flood", label: "Flood Assessment", icon: "≈" },
+        { id: "satellite", label: "Satellite Intelligence", icon: "◈" },
         { id: "change", label: "Change Detection", icon: "▣" },
+        { id: "coordinator", label: "AI Coordinator", icon: "✳" },
       ],
     },
     {
       heading: "MANAGEMENT",
       items: [
-        { id: "reports", label: "Reports", icon: "▤" },
+        { id: "reports", label: "Reports & Exports", icon: "▤" },
       ],
     },
   ];
 
   return (
     <div className="app-shell">
-      {/* SIDEBAR */}
-
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-logo">G</div>
@@ -1448,7 +2096,6 @@ export default function App() {
                 >
                   <span className="nav-icon">{item.icon}</span>
                   <span>{item.label}</span>
-
                   {activePage === item.id && (
                     <span className="nav-active-dot" />
                   )}
@@ -1462,11 +2109,9 @@ export default function App() {
           <div className="sidebar-orbit">◎</div>
           <strong>Observe. Understand. Respond.</strong>
           <p>Geospatial tools for environmental awareness.</p>
-          <div className="sidebar-version">GEOGUARD · DEMO VERSION</div>
+          <div className="sidebar-version">GEOGUARD · AI WORKSPACE</div>
         </div>
       </aside>
-
-      {/* MAIN CONTENT */}
 
       <main className="main-content">
         <header className="topbar">
@@ -1488,7 +2133,7 @@ export default function App() {
               </strong>
             </div>
 
-            <StatusBadge type="success">Demo environment</StatusBadge>
+            <StatusBadge type="success">Local backend</StatusBadge>
 
             <div className="topbar-divider" />
 
@@ -1498,7 +2143,6 @@ export default function App() {
                 <strong>GeoGuard analyst</strong>
                 <small>Local session</small>
               </div>
-              <span>⌄</span>
             </div>
           </div>
         </header>
@@ -1508,9 +2152,7 @@ export default function App() {
 
           <footer className="app-footer">
             <span>GeoGuard Earth Intelligence</span>
-            <span>
-              Demonstration environment · {new Date().getFullYear()}
-            </span>
+            <span>AI-powered geospatial monitoring</span>
           </footer>
         </div>
       </main>

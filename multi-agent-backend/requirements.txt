@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic>=2.7,<3
+httpx
+torch
+torchvision
+pillow
+numpy
+rasterio
+python-dotenv
+langgraph
+langchain-google-genai
