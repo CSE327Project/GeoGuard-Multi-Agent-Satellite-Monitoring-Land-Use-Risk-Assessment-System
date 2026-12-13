@@ -1,0 +1,39 @@
+{
+  "test_loss": 1.0462302596945512,
+  "precision": 0.43792859397265516,
+  "recall": 0.3740256451622708,
+  "f1": 0.4034624489499031,
+  "iou": 0.25271090862178286,
+  "accuracy": 0.9433958497765937,
+  "best_validation_f1": 0.41438547132143594,
+  "training_cities": [
+    "aguasclaras",
+    "beihai",
+    "bercy",
+    "bordeaux",
+    "hongkong",
+    "mumbai",
+    "nantes",
+    "paris",
+    "pisa",
+    "rennes",
+    "saclay_e"
+  ],
+  "validation_cities": [
+    "abudhabi",
+    "beirut",
+    "cupertino"
+  ],
+  "test_cities": [
+    "brasilia",
+    "montpellier",
+    "norcia",
+    "rio",
+    "saclay_w",
+    "valencia",
+    "dubai",
+    "lasvegas",
+    "milano",
+    "chongqing"
+  ]
+}
