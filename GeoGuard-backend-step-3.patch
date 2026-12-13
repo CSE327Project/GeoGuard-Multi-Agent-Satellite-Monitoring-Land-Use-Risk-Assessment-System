@@ -1,0 +1,822 @@
+From e7a5326dfdc2ee33407a65019d2df92d02bd9c2e Mon Sep 17 00:00:00 2001
+Date: Wed, 9 Dec 2026 13:12:01 +0600
+Subject: [PATCH] Add satellite image download for the visible map area
+
+- Backend: GET /api/imagery stitches Esri World Imagery tiles for the given
+  bounds and zoom into one cropped PNG with the imagery credit, validates the
+  area (max 64 tiles), retries flaky tiles once, caches tiles, and returns
+  clear {"error": ...} messages
+- React frontend: add a "Download satellite image" button to the map toolbar
+- Add Pillow to requirements.txt and 33 tests (58 total, no real network)
+
+---
+ backend/app/config.py           |   7 +
+ backend/app/main.py             |   3 +-
+ backend/app/routes/imagery.py   |  33 ++++
+ backend/app/services/imagery.py | 223 +++++++++++++++++++++++
+ backend/requirements.txt        |   1 +
+ backend/tests/conftest.py       |  30 +++-
+ backend/tests/test_imagery.py   | 309 ++++++++++++++++++++++++++++++++
+ frontend/src/App.css            |   7 +-
+ frontend/src/App.jsx            |  66 ++++++-
+ 9 files changed, 675 insertions(+), 4 deletions(-)
+ create mode 100644 backend/app/routes/imagery.py
+ create mode 100644 backend/app/services/imagery.py
+ create mode 100644 backend/tests/test_imagery.py
+
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 24dc4da..987e44a 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -39,3 +39,10 @@ GEOCODER_USER_AGENT = os.getenv(
+     "GEOCODER_USER_AGENT", "GeoGuard-CSE327-StudentProject/1.0"
+ )
+ GEOCODER_TIMEOUT_SECONDS = float(os.getenv("GEOCODER_TIMEOUT_SECONDS", "8"))
++
++# Satellite imagery download (Esri World Imagery tiles). {z}/{y}/{x} are filled in.
++IMAGERY_TILE_URL = os.getenv(
++    "IMAGERY_TILE_URL",
++    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
++)
++IMAGERY_TIMEOUT_SECONDS = float(os.getenv("IMAGERY_TIMEOUT_SECONDS", "10"))
+diff --git a/backend/app/main.py b/backend/app/main.py
+index e30a630..4dcf3fa 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -8,7 +8,7 @@ from app.errors import (
+     api_error_handler,
+     validation_error_handler,
+ )
+-from app.routes import health, search
++from app.routes import health, imagery, search
+ 
+ app = FastAPI(title="GeoGuard API")
+ 
+@@ -24,3 +24,4 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
+ 
+ app.include_router(health.router)
+ app.include_router(search.router)
++app.include_router(imagery.router)
+diff --git a/backend/app/routes/imagery.py b/backend/app/routes/imagery.py
+new file mode 100644
+index 0000000..376cc6d
+--- /dev/null
++++ b/backend/app/routes/imagery.py
+@@ -0,0 +1,33 @@
++from fastapi import APIRouter, Query
++from fastapi.responses import Response
++
++from app.services import imagery
++
++router = APIRouter(prefix="/api", tags=["imagery"])
++
++
++@router.get(
++    "/imagery",
++    responses={200: {"content": {"image/png": {}}, "description": "Satellite image (PNG)"}},
++)
++async def satellite_image(
++    south: float = Query(..., description="Southern edge of the area (latitude)"),
++    west: float = Query(..., description="Western edge of the area (longitude)"),
++    north: float = Query(..., description="Northern edge of the area (latitude)"),
++    east: float = Query(..., description="Eastern edge of the area (longitude)"),
++    zoom: int = Query(..., description="Map zoom level (0-19) the area is shown at"),
++):
++    """Satellite image of a map area, ready to download as a PNG."""
++    png = await imagery.build_satellite_png(south, west, north, east, zoom)
++
++    centre_lat = (south + north) / 2
++    centre_lon = (west + east) / 2
++    filename = f"GeoGuard_satellite_{centre_lat:.4f}_{centre_lon:.4f}_z{zoom}.png"
++    return Response(
++        content=png,
++        media_type="image/png",
++        headers={
++            "Content-Disposition": f'attachment; filename="{filename}"',
++            "Cache-Control": "no-store",
++        },
++    )
+diff --git a/backend/app/services/imagery.py b/backend/app/services/imagery.py
+new file mode 100644
+index 0000000..92eaa14
+--- /dev/null
++++ b/backend/app/services/imagery.py
+@@ -0,0 +1,223 @@
++"""Satellite image of the visible map area (FR4 / FR5).
++
++The frontend sends the bounds and zoom level of the map the user is looking at.
++We download the covering Esri World Imagery tiles, stitch them together, crop to
++the exact area, add the required attribution and return one PNG.
++"""
++
++import asyncio
++import io
++import math
++
++import httpx
++from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
++
++from app.config import (
++    GEOCODER_USER_AGENT,
++    IMAGERY_TILE_URL,
++    IMAGERY_TIMEOUT_SECONDS,
++)
++from app.errors import ApiError
++
++TILE_SIZE = 256
++PIXEL_TOLERANCE = 1e-6
++MAX_ZOOM = 19
++# Web-Mercator maps stop at about +/-85.05 degrees latitude.
++MAX_LATITUDE = 85.0511
++# Keeps one request small: 64 tiles is at most 2048 x 2048 pixels of imagery.
++MAX_TILES = 64
++MAX_PARALLEL_DOWNLOADS = 8
++TILE_CACHE_MAX_ENTRIES = 256
++
++ATTRIBUTION_FULL = "Imagery: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
++ATTRIBUTION_SHORT = "Imagery: Esri"
++
++# Tests replace this with an httpx.MockTransport so no real network is used.
++_transport: httpx.AsyncBaseTransport | None = None
++
++# (zoom, x, y) -> tile image bytes. Oldest entry is dropped when full.
++_tile_cache: dict[tuple[int, int, int], bytes] = {}
++
++
++def clear_cache() -> None:
++    _tile_cache.clear()
++
++
++# ---------------------------------------------------------------- map maths
++
++
++def to_pixel(lat: float, lon: float, zoom: int) -> tuple[float, float]:
++    """Latitude/longitude -> pixel position on the whole-world map at `zoom`."""
++    world = TILE_SIZE * (2**zoom)
++    x = (lon + 180.0) / 360.0 * world
++    sin_lat = math.sin(math.radians(lat))
++    y = (0.5 - math.log((1 + sin_lat) / (1 - sin_lat)) / (4 * math.pi)) * world
++    return x, y
++
++
++def plan_area(
++    south: float, west: float, north: float, east: float, zoom: int
++) -> tuple[tuple[float, float, float, float], range, range]:
++    """Return the pixel box of the area plus the tile columns and rows covering it."""
++    left, top = to_pixel(north, west, zoom)
++    right, bottom = to_pixel(south, east, zoom)
++
++    max_index = 2**zoom - 1
++
++    def tile_span(start: float, end: float) -> range:
++        # A tiny tolerance (far below one pixel) stops an edge that sits exactly
++        # on a tile border, give or take floating-point noise, from pulling in a
++        # whole extra tile.
++        first = max(0, int((start + PIXEL_TOLERANCE) // TILE_SIZE))
++        last = min(max_index, int((end - PIXEL_TOLERANCE) // TILE_SIZE))
++        return range(first, max(first, last) + 1)
++
++    columns = tile_span(left, right)
++    rows = tile_span(top, bottom)
++    return (left, top, right, bottom), columns, rows
++
++
++def validate_area(
++    south: float, west: float, north: float, east: float, zoom: int
++) -> None:
++    if not (-MAX_LATITUDE <= south < north <= MAX_LATITUDE):
++        raise ApiError(
++            "Invalid map area: 'south' must be below 'north', and both must "
++            f"be between -{MAX_LATITUDE:g} and {MAX_LATITUDE:g}.",
++            422,
++        )
++    if not (-180 <= west < east <= 180):
++        raise ApiError(
++            "Invalid map area: 'west' must be left of 'east', and both must be "
++            "between -180 and 180. Pan the map back so it does not cross the "
++            "edge of the world and try again.",
++            422,
++        )
++    if not (0 <= zoom <= MAX_ZOOM):
++        raise ApiError(f"Invalid zoom: it must be between 0 and {MAX_ZOOM}.", 422)
++
++
++# ---------------------------------------------------------------- downloading
++
++
++def _cache_put(key: tuple[int, int, int], data: bytes) -> None:
++    if len(_tile_cache) >= TILE_CACHE_MAX_ENTRIES:
++        _tile_cache.pop(next(iter(_tile_cache)))
++    _tile_cache[key] = data
++
++
++async def _download_tile(
++    client: httpx.AsyncClient, zoom: int, x: int, y: int
++) -> bytes:
++    key = (zoom, x, y)
++    cached = _tile_cache.get(key)
++    if cached is not None:
++        return cached
++
++    url = IMAGERY_TILE_URL.format(z=zoom, x=x, y=y)
++    last_problem = "no response"
++    for _attempt in range(2):  # one retry for a flaky connection
++        try:
++            response = await client.get(url)
++        except httpx.HTTPError as error:
++            last_problem = type(error).__name__
++            continue
++
++        if response.status_code == 404:
++            raise ApiError(
++                "Satellite imagery is not available for this area at this zoom "
++                "level. Zoom out and try again.",
++                404,
++            )
++        if response.status_code == 200:
++            _cache_put(key, response.content)
++            return response.content
++        last_problem = f"HTTP {response.status_code}"
++
++    raise ApiError(
++        "Satellite imagery is unavailable right now. Please try again "
++        f"({last_problem}).",
++        502,
++    )
++
++
++# ---------------------------------------------------------------- image building
++
++
++def _decode_tile(data: bytes) -> Image.Image:
++    try:
++        tile = Image.open(io.BytesIO(data))
++        tile.load()
++    except (UnidentifiedImageError, OSError):
++        raise ApiError("Satellite imagery provider returned an unreadable tile.", 502)
++    if tile.size != (TILE_SIZE, TILE_SIZE):
++        raise ApiError("Satellite imagery provider returned an unexpected tile size.", 502)
++    return tile.convert("RGB")
++
++
++def _add_attribution(image: Image.Image) -> None:
++    """Draw the imagery credit on a dark strip along the bottom edge."""
++    draw = ImageDraw.Draw(image, "RGBA")
++    font = ImageFont.load_default(size=12)
++    for text in (ATTRIBUTION_FULL, ATTRIBUTION_SHORT):
++        text_width = draw.textlength(text, font=font)
++        if text_width + 12 <= image.width:
++            strip_height = 20
++            if image.height < strip_height * 2:
++                return  # too small to cover without hiding the picture
++            top = image.height - strip_height
++            draw.rectangle([0, top, image.width, image.height], fill=(0, 0, 0, 150))
++            draw.text((6, top + 3), text, font=font, fill=(255, 255, 255, 255))
++            return
++
++
++async def build_satellite_png(
++    south: float, west: float, north: float, east: float, zoom: int
++) -> bytes:
++    validate_area(south, west, north, east, zoom)
++    (left, top, right, bottom), columns, rows = plan_area(
++        south, west, north, east, zoom
++    )
++
++    if len(columns) * len(rows) > MAX_TILES:
++        raise ApiError(
++            "The selected area is too large to download at this zoom level. "
++            "Zoom out less, or zoom in on a smaller area, and try again.",
++            422,
++        )
++
++    gate = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
++
++    async def limited(client: httpx.AsyncClient, x: int, y: int) -> bytes:
++        async with gate:
++            return await _download_tile(client, zoom, x, y)
++
++    async with httpx.AsyncClient(
++        timeout=IMAGERY_TIMEOUT_SECONDS,
++        headers={"User-Agent": GEOCODER_USER_AGENT},
++        transport=_transport,
++    ) as client:
++        coordinates = [(x, y) for y in rows for x in columns]
++        tiles = await asyncio.gather(*(limited(client, x, y) for x, y in coordinates))
++
++    canvas = Image.new("RGB", (len(columns) * TILE_SIZE, len(rows) * TILE_SIZE))
++    for (x, y), data in zip(coordinates, tiles):
++        canvas.paste(
++            _decode_tile(data),
++            ((x - columns.start) * TILE_SIZE, (y - rows.start) * TILE_SIZE),
++        )
++
++    origin_x = columns.start * TILE_SIZE
++    origin_y = rows.start * TILE_SIZE
++    crop_box = (
++        round(left - origin_x),
++        round(top - origin_y),
++        max(round(right - origin_x), round(left - origin_x) + 1),
++        max(round(bottom - origin_y), round(top - origin_y) + 1),
++    )
++    result = canvas.crop(crop_box)
++    _add_attribution(result)
++
++    output = io.BytesIO()
++    result.save(output, format="PNG")
++    return output.getvalue()
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 0c868b3..6c0e953 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -10,6 +10,7 @@ httptools==0.9.0
+ httpx==0.29.0
+ idna==3.21
+ opentelemetry-api==1.46.0
++pillow==13.0.0
+ pydantic==2.14.4
+ pydantic_core==2.50.5
+ python-dotenv==1.2.4
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index 2efbda3..d37b379 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -3,7 +3,35 @@ import pytest
+ from fastapi.testclient import TestClient
+ 
+ from app.main import app
+-from app.services import geocoding
++from app.services import geocoding, imagery
++
++
++@pytest.fixture(autouse=True)
++def isolated_imagery(monkeypatch):
++    """Every test starts with an empty tile cache and no real network."""
++    imagery.clear_cache()
++    monkeypatch.setattr(imagery, "_transport", None)
++    yield
++    imagery.clear_cache()
++
++
++@pytest.fixture
++def fake_tile_server(monkeypatch):
++    """Install a fake satellite-tile server. Returns the list of requests it got."""
++
++    def install(handler):
++        received: list[httpx.Request] = []
++
++        def recording_handler(request: httpx.Request) -> httpx.Response:
++            received.append(request)
++            return handler(request)
++
++        monkeypatch.setattr(
++            imagery, "_transport", httpx.MockTransport(recording_handler)
++        )
++        return received
++
++    return install
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/backend/tests/test_imagery.py b/backend/tests/test_imagery.py
+new file mode 100644
+index 0000000..3edbb66
+--- /dev/null
++++ b/backend/tests/test_imagery.py
+@@ -0,0 +1,309 @@
++import io
++import math
++
++import httpx
++import pytest
++from PIL import Image
++
++from app.services import imagery
++
++
++# ------------------------------------------------------------------ helpers
++
++
++def pixel_to_lonlat(px, py, zoom):
++    """Inverse of imagery.to_pixel, written independently for the tests."""
++    world = 256 * 2**zoom
++    lon = px / world * 360 - 180
++    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * py / world))))
++    return lat, lon
++
++
++def area(left, top, right, bottom, zoom):
++    """Query parameters for the world-pixel box (left, top)-(right, bottom)."""
++    north, west = pixel_to_lonlat(left, top, zoom)
++    south, east = pixel_to_lonlat(right, bottom, zoom)
++    return {"south": south, "west": west, "north": north, "east": east, "zoom": zoom}
++
++
++def tile_color(x, y):
++    return (100 + x * 20, 100 + y * 20, 200)
++
++
++def tile_png(color=(120, 140, 160), size=(256, 256)):
++    buffer = io.BytesIO()
++    Image.new("RGB", size, color).save(buffer, format="PNG")
++    return buffer.getvalue()
++
++
++def zyx(request):
++    """(z, y, x) from an Esri-style .../tile/{z}/{y}/{x} URL."""
++    z, y, x = request.url.path.split("/")[-3:]
++    return int(z), int(y), int(x)
++
++
++def colored_tiles(request):
++    _, y, x = zyx(request)
++    return httpx.Response(200, content=tile_png(tile_color(x, y)))
++
++
++def open_png(response):
++    return Image.open(io.BytesIO(response.content))
++
++
++# ------------------------------------------------------------------ map maths
++
++
++def test_to_pixel_known_points():
++    assert imagery.to_pixel(0, 0, 0) == pytest.approx((128, 128))
++    assert imagery.to_pixel(0, -180, 3) == pytest.approx((0, 1024))
++    # The top edge of the Web-Mercator map is about 85.05 degrees north.
++    assert imagery.to_pixel(85.0511, 0, 0)[1] == pytest.approx(0, abs=0.01)
++
++
++# ------------------------------------------------------------------ success
++
++
++def test_returns_a_stitched_cropped_png(client, fake_tile_server):
++    fake_tile_server(colored_tiles)
++
++    response = client.get("/api/imagery", params=area(300, 300, 700, 700, 2))
++
++    assert response.status_code == 200
++    assert response.headers["content-type"] == "image/png"
++    assert response.headers["content-disposition"].startswith(
++        'attachment; filename="GeoGuard_satellite_'
++    )
++    image = open_png(response)
++    assert image.size == (400, 400)
++    # Each corner must come from the right tile (columns 1-2, rows 1-2).
++    # Sample the bottom row above the attribution strip.
++    assert image.getpixel((10, 10)) == tile_color(1, 1)
++    assert image.getpixel((390, 10)) == tile_color(2, 1)
++    assert image.getpixel((10, 370)) == tile_color(1, 2)
++    assert image.getpixel((390, 370)) == tile_color(2, 2)
++
++
++def test_downloads_only_the_tiles_it_needs_in_esri_order(client, fake_tile_server):
++    requests = fake_tile_server(colored_tiles)
++
++    client.get("/api/imagery", params=area(300, 300, 700, 700, 2))
++
++    assert sorted(zyx(r) for r in requests) == [
++        (2, 1, 1),
++        (2, 1, 2),
++        (2, 2, 1),
++        (2, 2, 2),
++    ]
++    assert all(r.headers["user-agent"] for r in requests)
++
++
++def test_an_area_exactly_on_a_tile_border_needs_just_one_tile(client, fake_tile_server):
++    requests = fake_tile_server(colored_tiles)
++
++    response = client.get("/api/imagery", params=area(256, 256, 512, 512, 2))
++
++    assert response.status_code == 200
++    assert len(requests) == 1
++    assert open_png(response).size == (256, 256)
++
++
++def test_whole_world_at_zoom_zero_is_a_single_tile(client, fake_tile_server):
++    requests = fake_tile_server(colored_tiles)
++
++    response = client.get(
++        "/api/imagery",
++        params={"south": -85.0511, "west": -180, "north": 85.0511, "east": 180, "zoom": 0},
++    )
++
++    assert response.status_code == 200
++    assert len(requests) == 1
++    assert open_png(response).size == (256, 256)
++
++
++def test_image_carries_an_attribution_strip(client, fake_tile_server):
++    fake_tile_server(colored_tiles)
++
++    response = client.get("/api/imagery", params=area(300, 300, 700, 700, 2))
++
++    image = open_png(response)
++    # Far right of the bottom strip has no text, so it is the tile darkened.
++    darkened = image.getpixel((395, 395))
++    original = tile_color(2, 2)
++    assert all(d < o for d, o in zip(darkened, original))
++    # The same column just above the strip is untouched.
++    assert image.getpixel((395, 370)) == original
++
++
++def test_a_tiny_area_still_gives_an_image(client, fake_tile_server):
++    fake_tile_server(colored_tiles)
++
++    response = client.get("/api/imagery", params=area(300, 300, 360, 340, 2))
++
++    assert response.status_code == 200
++    assert open_png(response).size == (60, 40)
++
++
++def test_jpeg_tiles_work_too(client, fake_tile_server):
++    def jpeg_tiles(request):
++        buffer = io.BytesIO()
++        Image.new("RGB", (256, 256), (30, 90, 40)).save(buffer, format="JPEG")
++        return httpx.Response(200, content=buffer.getvalue())
++
++    fake_tile_server(jpeg_tiles)
++
++    response = client.get("/api/imagery", params=area(300, 300, 700, 700, 2))
++
++    assert response.status_code == 200
++    assert open_png(response).size == (400, 400)
++
++
++def test_a_repeat_download_reuses_cached_tiles(client, fake_tile_server):
++    requests = fake_tile_server(colored_tiles)
++    params = area(300, 300, 700, 700, 2)
++
++    client.get("/api/imagery", params=params)
++    first_count = len(requests)
++    second = client.get("/api/imagery", params=params)
++
++    assert second.status_code == 200
++    assert len(requests) == first_count
++
++
++# ------------------------------------------------------------------ bad input
++
++GOOD = {"south": 23.7, "west": 90.3, "north": 23.9, "east": 90.5, "zoom": 12}
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        {"south": 23.9},  # south == north
++        {"south": 24.0},  # south above north
++        {"north": 86},  # beyond the Web-Mercator limit
++        {"south": -86},
++        {"west": 90.5},  # west == east
++        {"west": 91},  # west right of east
++        {"west": -181},
++        {"east": 181},
++        {"zoom": -1},
++        {"zoom": 20},
++    ],
++)
++def test_rejects_an_invalid_area_or_zoom(client, fake_tile_server, change):
++    requests = fake_tile_server(colored_tiles)
++
++    response = client.get("/api/imagery", params={**GOOD, **change})
++
++    assert response.status_code == 422
++    assert "error" in response.json()
++    assert requests == []
++
++
++@pytest.mark.parametrize("missing", ["south", "west", "north", "east", "zoom"])
++def test_every_parameter_is_required(client, missing):
++    params = {k: v for k, v in GOOD.items() if k != missing}
++
++    response = client.get("/api/imagery", params=params)
++
++    assert response.status_code == 422
++    assert missing in response.json()["error"]
++
++
++def test_rejects_non_numeric_values(client):
++    response = client.get("/api/imagery", params={**GOOD, "south": "abc"})
++
++    assert response.status_code == 422
++    assert "south" in response.json()["error"]
++
++
++def test_rejects_an_area_that_needs_too_many_tiles(client, fake_tile_server):
++    requests = fake_tile_server(colored_tiles)
++
++    response = client.get(
++        "/api/imagery",
++        params={"south": -60, "west": -170, "north": 60, "east": 170, "zoom": 6},
++    )
++
++    assert response.status_code == 422
++    assert "too large" in response.json()["error"]
++    assert requests == []  # nothing was downloaded
++
++
++# ------------------------------------------------------------------ provider problems
++
++SINGLE_TILE = area(300, 300, 400, 400, 2)
++
++
++def test_provider_error_is_retried_once_then_reported_as_502(client, fake_tile_server):
++    requests = fake_tile_server(lambda request: httpx.Response(500))
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 502
++    assert "unavailable" in response.json()["error"]
++    assert len(requests) == 2
++
++
++def test_a_flaky_tile_succeeds_on_the_retry(client, fake_tile_server):
++    responses = [httpx.Response(500), httpx.Response(200, content=tile_png())]
++    requests = fake_tile_server(lambda request: responses.pop(0))
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 200
++    assert len(requests) == 2
++
++
++def test_timeout_becomes_502(client, fake_tile_server):
++    def time_out(request):
++        raise httpx.ReadTimeout("too slow", request=request)
++
++    fake_tile_server(time_out)
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 502
++    assert "unavailable" in response.json()["error"]
++
++
++def test_missing_tile_tells_the_user_to_zoom_out(client, fake_tile_server):
++    requests = fake_tile_server(lambda request: httpx.Response(404))
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 404
++    assert "Zoom out" in response.json()["error"]
++    assert len(requests) == 1  # a missing tile is not retried
++
++
++def test_unreadable_tile_becomes_502(client, fake_tile_server):
++    fake_tile_server(lambda request: httpx.Response(200, content=b"<html>nope</html>"))
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 502
++    assert "unreadable" in response.json()["error"]
++
++
++def test_wrong_sized_tile_becomes_502(client, fake_tile_server):
++    fake_tile_server(
++        lambda request: httpx.Response(200, content=tile_png(size=(100, 100)))
++    )
++
++    response = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert response.status_code == 502
++    assert "tile size" in response.json()["error"]
++
++
++def test_failed_tiles_are_not_cached(client, fake_tile_server):
++    responses = [httpx.Response(500), httpx.Response(500), httpx.Response(200, content=tile_png())]
++    requests = fake_tile_server(lambda request: responses.pop(0))
++
++    first = client.get("/api/imagery", params=SINGLE_TILE)
++    second = client.get("/api/imagery", params=SINGLE_TILE)
++
++    assert first.status_code == 502
++    assert second.status_code == 200
++    assert len(requests) == 3
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 24c10da..8fe65eb 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -1005,11 +1005,16 @@ textarea:focus {
+   transition: .2s ease;
+ }
+ 
+-.secondary-button:hover {
++.secondary-button:hover:not(:disabled) {
+   border-color: var(--teal);
+   background: #EFF5F0;
+ }
+ 
++.secondary-button:disabled {
++  opacity: .6;
++  cursor: not-allowed;
++}
++
+ /* =========================================================
+    ASSESSMENT PANEL
+ ========================================================= */
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 37c4196..5318274 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo, useState } from "react";
++import { useEffect, useMemo, useRef, useState } from "react";
+ import {
+   MapContainer,
+   TileLayer,
+@@ -240,6 +240,8 @@ function GeoMap({
+ }) {
+   const [search, setSearch] = useState("");
+   const [searching, setSearching] = useState(false);
++  const [downloading, setDownloading] = useState(false);
++  const mapRef = useRef(null);
+ 
+   const currentLayer = MAP_LAYERS[layer];
+ 
+@@ -290,6 +292,58 @@ function GeoMap({
+     }
+   }
+ 
++  // Downloads a satellite image (PNG) of the area currently visible on the map.
++  async function downloadImage() {
++    const map = mapRef.current;
++    if (!map || downloading) return;
++
++    const bounds = map.getBounds();
++    const center = map.getCenter();
++    const zoom = Math.round(map.getZoom());
++    const clamp = (value, limit) => Math.min(limit, Math.max(-limit, value));
++
++    const query = new URLSearchParams({
++      south: clamp(bounds.getSouth(), 85).toFixed(6),
++      west: clamp(bounds.getWest(), 180).toFixed(6),
++      north: clamp(bounds.getNorth(), 85).toFixed(6),
++      east: clamp(bounds.getEast(), 180).toFixed(6),
++      zoom: String(zoom),
++    });
++
++    setDownloading(true);
++
++    try {
++      const response = await fetch(`${API_URL}/api/imagery?${query}`);
++
++      if (!response.ok) {
++        const data = await response.json().catch(() => ({}));
++        alert(
++          data.error ||
++            "Unable to download the satellite image. Please try again."
++        );
++        return;
++      }
++
++      const url = URL.createObjectURL(await response.blob());
++      const link = document.createElement("a");
++
++      link.href = url;
++      link.download = `GeoGuard_satellite_${center.lat.toFixed(4)}_${center.lng.toFixed(4)}_z${zoom}.png`;
++
++      document.body.appendChild(link);
++      link.click();
++      link.remove();
++
++      URL.revokeObjectURL(url);
++    } catch {
++      alert(
++        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++      );
++    } finally {
++      setDownloading(false);
++    }
++  }
++
+   return (
+     <div className={`map-panel ${fullHeight ? "map-full" : ""}`}>
+       <div className="map-toolbar">
+@@ -310,6 +364,15 @@ function GeoMap({
+ 
+         <div className="map-toolbar-actions">
+           <button type="button" className="text-button" onClick={() => setPosition(DEFAULT_CENTER)}>Reset view</button>
++          <button
++            type="button"
++            className="secondary-button"
++            onClick={downloadImage}
++            disabled={downloading}
++            title="Download a satellite image of the area shown on the map"
++          >
++            {downloading ? "Preparing image..." : "Download satellite image"}
++          </button>
+           <StatusBadge type="success">Map tiles available</StatusBadge>
+         </div>
+       </div>
+@@ -327,6 +390,7 @@ function GeoMap({
+ 
+       <div className="map-visual">
+         <MapContainer
++          ref={mapRef}
+           center={position}
+           zoom={12}
+           scrollWheelZoom={true}
+-- 
+2.43.0
+
