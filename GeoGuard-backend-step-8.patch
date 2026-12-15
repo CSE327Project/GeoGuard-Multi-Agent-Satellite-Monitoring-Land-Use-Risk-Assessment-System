@@ -1,0 +1,279 @@
+From 38733ccfb7ae1dbbb54aa6051646e222b3e4a4c3 Mon Sep 17 00:00:00 2001
+Date: Thu, 10 Dec 2026 09:40:13 +0600
+Subject: [PATCH] Connect the Reports page to the report backend (React)
+
+
+---
+ frontend/src/App.jsx | 180 ++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 142 insertions(+), 38 deletions(-)
+
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 8bbf14e..9011fd1 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -989,7 +989,25 @@ function ChangeOverlayView({ afterUrl, overlay, showChanges }) {
+   );
+ }
+ 
+-function ChangeDetection() {
++// The numbers of a finished comparison, in the shape POST /api/reports expects.
++function summariseChange(result) {
++  const label = result.alignment?.label || "";
++  return {
++    changed_percent: result.changed_percent,
++    change_level_label: result.change_level_label,
++    sensitivity: result.sensitivity,
++    before_date: result.before?.date || null,
++    after_date: result.after?.date || null,
++    days_between: result.days_between ?? null,
++    alignment_label: label ? label[0].toUpperCase() + label.slice(1) : null,
++    alignment_score: result.alignment?.score ?? null,
++    changed_pixels: result.changed_pixels,
++    total_pixels: result.total_pixels,
++    warnings: (result.warnings || []).slice(0, 10),
++  };
++}
++
++function ChangeDetection({ onSummary }) {
+   const [before, setBefore] = useState(null);
+   const [after, setAfter] = useState(null);
+   const [afterUrl, setAfterUrl] = useState("");
+@@ -1003,6 +1021,12 @@ function ChangeDetection() {
+   const [split, setSplit] = useState(50);
+   const afterUrlRef = useRef("");
+ 
++  // Tell the app about the finished comparison so the Reports page can use the
++  // same numbers (and forget them when the result is cleared).
++  useEffect(() => {
++    onSummary?.(result ? summariseChange(result) : null);
++  }, [result, onSummary]);
++
+   // Free the browser's copy of the later image when leaving the page.
+   useEffect(
+     () => () => {
+@@ -1342,48 +1366,84 @@ function ChangeDetection() {
+ // REPORTS PAGE
+ // ==========================================
+ 
+-function Reports({ position, layer }) {
++function Reports({ position, layer, changeSummary }) {
+   const [reportTitle, setReportTitle] = useState(
+     "GeoGuard Monitoring Report"
+   );
++  const [includeSummary, setIncludeSummary] = useState(true);
+   const [includeMap, setIncludeMap] = useState(true);
+   const [includeWorkflow, setIncludeWorkflow] = useState(true);
+   const [includeLimitations, setIncludeLimitations] = useState(true);
+   const [downloaded, setDownloaded] = useState(false);
++  const [report, setReport] = useState(null);
++  const [updating, setUpdating] = useState(false);
++  const [error, setError] = useState("");
+ 
+-  function buildReport() {
+-    const sections = [];
+-
+-    if (includeMap) {
+-      sections.push(
+-        `MAP INFORMATION\nLatitude: ${position[0].toFixed(6)}\nLongitude: ${position[1].toFixed(6)}\nSelected map layer: ${MAP_LAYERS[layer].name}`
+-      );
+-    }
+-
+-    if (includeWorkflow) {
+-      sections.push(
+-        "WORKFLOW STATUS\nFlood assessment: Not processed\nSatellite analysis: Not processed\nChange detection: Not processed"
+-      );
+-    }
+-
+-    if (includeLimitations) {
+-      sections.push(
+-        "DATA AND MODEL LIMITATIONS\nThis frontend report does not contain AI-generated predictions or verified environmental measurements. Real analysis requires connected GeoGuard backend services and validated input data."
+-      );
+-    }
+-
+-    return `GEOGUARD | EARTH INTELLIGENCE
+-${reportTitle}
+-Generated: ${new Date().toLocaleString()}
+-Environment: Demonstration frontend
++  const lat = position[0];
++  // The map can wrap around the world; the API wants -180..180.
++  const lon = ((((position[1] + 180) % 360) + 360) % 360) - 180;
+ 
+-${sections.join("\n\n")}
+-
+-END OF REPORT`;
+-  }
++  // Ask the backend for the report whenever something it depends on changes
++  // (waiting briefly while the title is being typed).
++  useEffect(() => {
++    const controller = new AbortController();
++    const timer = setTimeout(async () => {
++      setUpdating(true);
++      try {
++        const response = await fetch(`${API_URL}/api/reports`, {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          signal: controller.signal,
++          body: JSON.stringify({
++            title: reportTitle,
++            location: { lat, lon },
++            layer,
++            include_summary: includeSummary,
++            include_map: includeMap,
++            include_workflow: includeWorkflow,
++            include_limitations: includeLimitations,
++            change_detection: changeSummary,
++          }),
++        });
++        const data = await response.json().catch(() => ({}));
++        if (!response.ok) {
++          setError(
++            data.error || "Unable to build the report. Please try again."
++          );
++          setReport(null);
++        } else {
++          setError("");
++          setReport(data);
++        }
++      } catch (problem) {
++        if (problem.name === "AbortError") return;
++        setError(
++          "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++        );
++        setReport(null);
++      }
++      setUpdating(false);
++    }, 400);
++
++    return () => {
++      clearTimeout(timer);
++      controller.abort();
++    };
++  }, [
++    reportTitle,
++    lat,
++    lon,
++    layer,
++    includeSummary,
++    includeMap,
++    includeWorkflow,
++    includeLimitations,
++    changeSummary,
++  ]);
+ 
+   function downloadReport() {
+-    const blob = new Blob([buildReport()], {
++    if (!report) return;
++    const blob = new Blob([report.text], {
+       type: "text/plain;charset=utf-8",
+     });
+ 
+@@ -1429,6 +1489,18 @@ END OF REPORT`;
+             </label>
+ 
+             <div className="report-options">
++              <label>
++                <input
++                  type="checkbox"
++                  checked={includeSummary}
++                  onChange={(e) => setIncludeSummary(e.target.checked)}
++                />
++                <span>
++                  <strong>Summary and next steps</strong>
++                  <small>Plain-language overview written from the results</small>
++                </span>
++              </label>
++
+               <label>
+                 <input
+                   type="checkbox"
+@@ -1467,7 +1539,11 @@ END OF REPORT`;
+             </div>
+ 
+             <div className="report-action-row">
+-              <button className="primary-button" onClick={downloadReport}>
++              <button
++                className="primary-button"
++                onClick={downloadReport}
++                disabled={!report}
++              >
+                 Download text report <span>↓</span>
+               </button>
+ 
+@@ -1479,6 +1555,14 @@ END OF REPORT`;
+               </button>
+             </div>
+ 
++            {error && <p className="notice-message">{error}</p>}
++
++            {report?.warnings.map((warning) => (
++              <p className="notice-message" key={warning}>
++                {warning}
++              </p>
++            ))}
++
+             {downloaded && (
+               <p className="notice-message notice-info">
+                 Your text report has been generated.
+@@ -1490,7 +1574,13 @@ END OF REPORT`;
+             title="Report preview"
+             subtitle="Preview of the report content before export"
+           >
+-            <pre className="report-preview">{buildReport()}</pre>
++            <pre className="report-preview">
++              {report
++                ? report.text
++                : updating
++                  ? "Building the report..."
++                  : "The report could not be built."}
++            </pre>
+           </Panel>
+         </div>
+ 
+@@ -1520,8 +1610,14 @@ END OF REPORT`;
+                 <StatusBadge type="warning">Not connected</StatusBadge>
+               </div>
+               <div>
+-                <span>Change model</span>
+-                <StatusBadge type="warning">Not connected</StatusBadge>
++                <span>Change detection</span>
++                {changeSummary ? (
++                  <StatusBadge type="success">
++                    {changeSummary.changed_percent.toFixed(1)}% changed
++                  </StatusBadge>
++                ) : (
++                  <StatusBadge type="warning">Not run yet</StatusBadge>
++                )}
+               </div>
+             </div>
+           </Panel>
+@@ -1550,6 +1646,8 @@ export default function App() {
+   const [activePage, setActivePage] = useState("dashboard");
+   const [position, setPosition] = useState(DEFAULT_CENTER);
+   const [layer, setLayer] = useState("satellite");
++  // Result of the last change-detection run, for the Reports page.
++  const [changeSummary, setChangeSummary] = useState(null);
+ 
+   const pageTitles = useMemo(
+     () => ({
+@@ -1616,10 +1714,16 @@ export default function App() {
+         return <FloodAssessment />;
+ 
+       case "change":
+-        return <ChangeDetection />;
++        return <ChangeDetection onSummary={setChangeSummary} />;
+ 
+       case "reports":
+-        return <Reports position={position} layer={layer} />;
++        return (
++          <Reports
++            position={position}
++            layer={layer}
++            changeSummary={changeSummary}
++          />
++        );
+ 
+       default:
+         return (
+-- 
+2.43.0
+
