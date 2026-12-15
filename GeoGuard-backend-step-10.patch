@@ -1,0 +1,410 @@
+From 2fba9994eef19a9f5d64add137286b23d154af1d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:32:10 +0600
+Subject: [PATCH] Connect Google sign-in to the React app
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ frontend/src/App.css |  97 +++++++++++++++++++++
+ frontend/src/App.jsx | 203 ++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 290 insertions(+), 10 deletions(-)
+
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 83b5797..18af43f 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -2596,3 +2596,100 @@ textarea:focus-visible {
+   font-size: 10px;
+   line-height: 1.5;
+ }
++
++
++/* =========================================================
++   SIGN IN WITH GOOGLE
++========================================================= */
++
++.auth-profile {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++}
++
++.auth-picture {
++  width: 36px;
++  height: 36px;
++  border-radius: 10px;
++  object-fit: cover;
++}
++
++.auth-names {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++  max-width: 190px;
++}
++
++.auth-names strong,
++.auth-names small {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.auth-names strong {
++  font-size: 11px;
++}
++
++.auth-names small {
++  color: var(--muted);
++  font-size: 10px;
++}
++
++.auth-button {
++  padding: 8px 14px;
++  font-size: 12px;
++}
++
++.auth-notice {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++
++  margin-bottom: 18px;
++  padding: 12px 16px;
++
++  border: 1px solid var(--warning);
++  border-left-width: 4px;
++  border-radius: var(--radius);
++  background: #FFF8EC;
++  color: var(--text);
++  font-size: 13px;
++}
++
++.sign-in-required {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 12px;
++
++  max-width: 520px;
++  margin: 40px auto;
++  padding: 36px 28px;
++  text-align: center;
++}
++
++.sign-in-required h2 {
++  margin: 0;
++  font-size: 20px;
++}
++
++.sign-in-required p {
++  margin: 0;
++  color: var(--muted);
++  font-size: 14px;
++  line-height: 1.6;
++}
++
++.sign-in-icon {
++  font-size: 30px;
++}
++
++@media (max-width: 900px) {
++  .auth-names {
++    display: none;
++  }
++}
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 9011fd1..94b16ed 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo, useRef, useState } from "react";
++import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import {
+   MapContainer,
+   TileLayer,
+@@ -21,6 +21,28 @@ const API_URL = (
+   import.meta.env.VITE_API_URL || "http://localhost:8000"
+ ).replace(/\/+$/, "");
+ 
++
++// ---- Sign in with Google --------------------------------------------------
++const AUTH_ERROR_MESSAGES = {
++  cancelled: "Google sign-in was cancelled.",
++  invalid_state:
++    "The sign-in could not be verified (it may have expired). Please try again.",
++  token_exchange_failed:
++    "Google did not complete the sign-in. Please try again in a moment.",
++  invalid_token: "Google's sign-in response could not be verified.",
++  email_not_verified: "Your Google email address is not verified.",
++  not_allowed: "This Google account is not allowed to use GeoGuard.",
++  not_configured:
++    "Google sign-in is not set up on the server yet (see backend/.env).",
++};
++
++// Tell the app a protected request was refused, so it can show the sign-in prompt.
++function notifySignedOut(response) {
++  if (response.status === 401) {
++    window.dispatchEvent(new Event("geoguard-signed-out"));
++  }
++}
++
+ const DEFAULT_CENTER = [23.8103, 90.4125];
+ 
+ const MAP_LAYERS = {
+@@ -334,9 +356,12 @@ function GeoMap({
+     setDownloading(true);
+ 
+     try {
+-      const response = await fetch(`${API_URL}/api/imagery?${query}`);
++      const response = await fetch(`${API_URL}/api/imagery?${query}`, {
++        credentials: "include",
++      });
+ 
+       if (!response.ok) {
++        notifySignedOut(response);
+         const data = await response.json().catch(() => ({}));
+         alert(
+           data.error ||
+@@ -1084,6 +1109,7 @@ function ChangeDetection({ onSummary }) {
+ 
+     try {
+       const response = await fetch(`${API_URL}/api/change-detection`, {
++        credentials: "include",
+         method: "POST",
+         body: form,
+       });
+@@ -1092,6 +1118,7 @@ function ChangeDetection({ onSummary }) {
+       const data = await response.json().catch(() => ({}));
+ 
+       if (!response.ok) {
++        notifySignedOut(response);
+         setMessage(
+           data.error || "Unable to compare the images. Please try again."
+         );
+@@ -1391,6 +1418,7 @@ function Reports({ position, layer, changeSummary }) {
+       setUpdating(true);
+       try {
+         const response = await fetch(`${API_URL}/api/reports`, {
++          credentials: "include",
+           method: "POST",
+           headers: { "Content-Type": "application/json" },
+           signal: controller.signal,
+@@ -1407,6 +1435,7 @@ function Reports({ position, layer, changeSummary }) {
+         });
+         const data = await response.json().catch(() => ({}));
+         if (!response.ok) {
++          notifySignedOut(response);
+           setError(
+             data.error || "Unable to build the report. Please try again."
+           );
+@@ -1638,6 +1667,73 @@ function Reports({ position, layer, changeSummary }) {
+   );
+ }
+ 
++// Shown instead of a page that needs a signed-in user.
++function SignInRequired({ auth, onSignIn, title }) {
++  return (
++    <section className="panel sign-in-required">
++      <div className="sign-in-icon">🔒</div>
++      <h2>{title} needs you to sign in</h2>
++      {!auth.loaded ? (
++        <p>Checking your sign-in…</p>
++      ) : auth.unreachable ? (
++        <p>
++          Unable to reach the GeoGuard server. Make sure the backend is running,
++          then reload the page.
++        </p>
++      ) : (
++        <>
++          <p>
++            Sign in with your Google account to use this feature. GeoGuard only
++            receives your name, email address and profile picture.
++          </p>
++          <button className="primary-button" onClick={onSignIn}>
++            Sign in with Google
++          </button>
++        </>
++      )}
++    </section>
++  );
++}
++
++// The sign-in button / signed-in user in the top bar.
++function AuthProfile({ auth, onSignIn, onSignOut }) {
++  if (!auth.loaded || auth.unreachable) {
++    return null;
++  }
++
++  if (!auth.user) {
++    return (
++      <button className="primary-button auth-button" onClick={onSignIn}>
++        Sign in with Google
++      </button>
++    );
++  }
++
++  return (
++    <div className="auth-profile">
++      {auth.user.picture ? (
++        <img
++          className="auth-picture"
++          src={auth.user.picture}
++          alt=""
++          referrerPolicy="no-referrer"
++        />
++      ) : (
++        <div className="user-avatar">
++          {(auth.user.name || "?").slice(0, 1).toUpperCase()}
++        </div>
++      )}
++      <div className="auth-names">
++        <strong>{auth.user.name}</strong>
++        <small>{auth.user.email}</small>
++      </div>
++      <button className="secondary-button auth-button" onClick={onSignOut}>
++        Sign out
++      </button>
++    </div>
++  );
++}
++
+ // ==========================================
+ // MAIN APPLICATION
+ // ==========================================
+@@ -1649,6 +1745,74 @@ export default function App() {
+   // Result of the last change-detection run, for the Reports page.
+   const [changeSummary, setChangeSummary] = useState(null);
+ 
++  // Who is signed in (asked from the backend; the login cookie is HttpOnly).
++  const [auth, setAuth] = useState({
++    loaded: false,
++    unreachable: false,
++    authRequired: true,
++    user: null,
++  });
++  const [authNotice, setAuthNotice] = useState("");
++
++  const refreshAuth = useCallback(async () => {
++    try {
++      const response = await fetch(`${API_URL}/api/auth/me`, {
++        credentials: "include",
++      });
++      const data = await response.json();
++      setAuth({
++        loaded: true,
++        unreachable: false,
++        authRequired: data.auth_required,
++        user: data.user,
++      });
++    } catch {
++      setAuth((previous) => ({ ...previous, loaded: true, unreachable: true }));
++    }
++  }, []);
++
++  useEffect(() => {
++    refreshAuth();
++    window.addEventListener("geoguard-signed-out", refreshAuth);
++    return () => window.removeEventListener("geoguard-signed-out", refreshAuth);
++  }, [refreshAuth]);
++
++  // Google sends the browser back with ?auth_error=... when sign-in failed.
++  useEffect(() => {
++    const url = new URL(window.location.href);
++    const code = url.searchParams.get("auth_error");
++    if (code) {
++      setAuthNotice(
++        AUTH_ERROR_MESSAGES[code] || "Sign-in failed. Please try again."
++      );
++      url.searchParams.delete("auth_error");
++      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
++    }
++  }, []);
++
++  function signIn() {
++    const returnTo = window.location.origin + window.location.pathname;
++    window.location.assign(
++      `${API_URL}/api/auth/google/login?return_to=${encodeURIComponent(returnTo)}`
++    );
++  }
++
++  async function signOut() {
++    try {
++      await fetch(`${API_URL}/api/auth/logout`, {
++        method: "POST",
++        credentials: "include",
++      });
++    } catch {
++      // the next refresh shows the real state either way
++    }
++    setChangeSummary(null);
++    await refreshAuth();
++  }
++
++  // Features that need a signed-in user are replaced by a sign-in prompt.
++  const locked = !auth.user && (!auth.loaded || auth.unreachable || auth.authRequired);
++
+   const pageTitles = useMemo(
+     () => ({
+       dashboard: "Overview",
+@@ -1714,9 +1878,23 @@ export default function App() {
+         return <FloodAssessment />;
+ 
+       case "change":
++        if (locked) {
++          return (
++            <SignInRequired
++              auth={auth}
++              onSignIn={signIn}
++              title="Change detection"
++            />
++          );
++        }
+         return <ChangeDetection onSummary={setChangeSummary} />;
+ 
+       case "reports":
++        if (locked) {
++          return (
++            <SignInRequired auth={auth} onSignIn={signIn} title="Reports" />
++          );
++        }
+         return (
+           <Reports
+             position={position}
+@@ -1843,18 +2021,23 @@ export default function App() {
+ 
+             <div className="topbar-divider" />
+ 
+-            <div className="user-profile">
+-              <div className="user-avatar">GG</div>
+-              <div>
+-                <strong>GeoGuard analyst</strong>
+-                <small>Local session</small>
+-              </div>
+-              <span>⌄</span>
+-            </div>
++            <AuthProfile auth={auth} onSignIn={signIn} onSignOut={signOut} />
+           </div>
+         </header>
+ 
+         <div className="page-content">
++          {authNotice && (
++            <div className="auth-notice" role="alert">
++              <span>{authNotice}</span>
++              <button
++                className="secondary-button"
++                onClick={() => setAuthNotice("")}
++              >
++                Dismiss
++              </button>
++            </div>
++          )}
++
+           {renderPage()}
+ 
+           <footer className="app-footer">
+-- 
+2.43.0
+
