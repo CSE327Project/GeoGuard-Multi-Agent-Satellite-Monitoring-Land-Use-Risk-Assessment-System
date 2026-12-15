@@ -1,0 +1,2059 @@
+From ca0d2728d49aad936d651fc76b2450ee654cd0eb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 12:43:09 +0600
+Subject: [PATCH] Add AI coordinator (POST /api/ai/analyze) with land-use,
+ change-detection and satellite-search agents
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ backend/AGENTS.md                       |  59 +++--
+ backend/app/main.py                     |   4 +-
+ backend/app/models/ai.py                |  83 ++++++
+ backend/app/models/analysis.py          |  12 -
+ backend/app/routes/ai.py                |  38 +++
+ backend/app/routes/analysis.py          |  29 --
+ backend/app/services/agent_loader.py    | 101 +++++++
+ backend/app/services/analysis.py        |  15 --
+ backend/app/services/change_agent.py    | 172 ++++++++++++
+ backend/app/services/coordinator.py     |  89 +++++++
+ backend/app/services/land_use_agent.py  |  87 +-----
+ backend/app/services/satellite_agent.py | 141 ++++++++++
+ backend/requirements.txt                |   1 +
+ backend/tests/conftest.py               |  10 +-
+ backend/tests/test_agents_real.py       | 137 ++++++++++
+ backend/tests/test_ai.py                | 336 ++++++++++++++++++++++++
+ backend/tests/test_analysis.py          |  57 ++--
+ backend/tests/test_land_use_real.py     |   6 +-
+ frontend/src/App.css                    |  15 ++
+ frontend/src/App.jsx                    | 288 +++++++++++++++++++-
+ 20 files changed, 1503 insertions(+), 177 deletions(-)
+ create mode 100644 backend/app/models/ai.py
+ create mode 100644 backend/app/routes/ai.py
+ delete mode 100644 backend/app/routes/analysis.py
+ create mode 100644 backend/app/services/agent_loader.py
+ create mode 100644 backend/app/services/change_agent.py
+ create mode 100644 backend/app/services/coordinator.py
+ create mode 100644 backend/app/services/satellite_agent.py
+ create mode 100644 backend/tests/test_agents_real.py
+ create mode 100644 backend/tests/test_ai.py
+
+diff --git a/backend/AGENTS.md b/backend/AGENTS.md
+index 2344adc..a52eda9 100644
+--- a/backend/AGENTS.md
++++ b/backend/AGENTS.md
+@@ -1,19 +1,41 @@
+-# Model agents inside the GeoGuard backend
++# AI agents inside the GeoGuard backend
+ 
+ The agents and model files live in `multi-agent-backend/`. The GeoGuard backend
+ (`backend/`, port 8000) loads them itself and runs them inside the same process,
+ so there is **no second service to start** - one terminal is enough.
+ 
+-| Feature | Agent used | Model file |
+-|---|---|---|
+-| Satellite Analysis | `multi-agent-backend/agents/land_use_agent` (EuroSAT ResNet18) | `multi-agent-backend/models/geoguard_eurosat_resnet18_best.pth` |
++```
++Browser (React / HTML UI)
++   |  POST /api/ai/analyze   (Google sign-in cookie)
++   v
++GeoGuard backend --- checks the user is signed in (require_user)
++   |
++   v
++Coordinator (backend/app/services/coordinator.py) --- picks the agent from `task`
++   |-- task=land_use         -> Land-use Classification Agent  -> EuroSAT ResNet18 weights
++   |-- task=change_detection -> Change Detection Agent         -> Siamese U-Net weights
++   `-- task=satellite_search -> Satellite Data Agent           -> Copernicus STAC catalogue
++```
++
++The browser only ever talks to port 8000. Routing is plain code (no Gemini, no API key).
++The agents' own code in `multi-agent-backend/agents/` is used unchanged.
++
++## The API
+ 
+-Every model request first goes through Google sign-in (`require_user`), so the
+-models are never reachable without logging in.
++`POST /api/ai/analyze` (multipart form) - always send `task`:
++
++| task | other fields |
++|---|---|
++| `land_use` | `image` (JPG/PNG/WEBP/TIFF, <= 10 MB), `analysis_type` = `land-cover` / `water` / `vegetation` |
++| `change_detection` | `date1`, `date2` (13-band Sentinel-2 GeoTIFFs, same size, CRS and grid, <= 150 MB each), `threshold` 0-1 (default 0.5) |
++| `satellite_search` | `bbox` = `west,south,east,north` (max 5 degrees wide/high), `start_date`, `end_date` (YYYY-MM-DD, from June 2015), `max_cloud_cover` 0-100 (default 20), `limit` 1-50 (default 10) |
++
++The answer is `{ "task": ..., "agent": ..., "result": {...} }`; errors are `{ "error": "..." }`.
++`GET /api/ai/status` says which agents are ready. Both need a signed-in user.
+ 
+ ## One-time setup (VS Code terminal, Windows)
+ 
+-The model needs PyTorch, which is now in `backend/requirements.txt`:
++The models need PyTorch and rasterio, which are in `backend/requirements.txt`:
+ 
+ ```powershell
+ cd backend
+@@ -32,20 +54,27 @@ cd backend
+ python -m uvicorn app.main:app --reload --port 8000
+ ```
+ 
+-The first analysis after the backend starts takes a few extra seconds while the
+-model loads; later ones are fast. The Satellite Analysis page shows "Model ready"
+-when PyTorch and the model file are found.
++The first analysis of each model after the backend starts takes a few extra seconds
++while the model loads. The satellite search needs an internet connection.
+ 
+ ## Settings (`backend/.env`, all optional)
+ 
+ - `AGENTS_DIR` - folder that holds `agents/` and `models/`. Default:
+   `multi-agent-backend` at the repository root.
+-- `ANALYSIS_MAX_UPLOAD_MB` - largest accepted image (default 10).
++- `ANALYSIS_MAX_UPLOAD_MB` - largest land-use image (default 10).
++
++## Not used
++
++`multi-agent-backend/agents/coordinator_agent` (the Gemini request classifier) is not
++used: it needs a Google AI API key, calls the other agents over HTTP, and imports
++langgraph. GeoGuard's own coordinator does the routing instead.
+ 
+ ## If something goes wrong
+ 
+-- "needs PyTorch" - run `pip install -r requirements.txt` in the active venv, restart.
++- "needs the 'torch' / 'rasterio' package" - run `pip install -r requirements.txt` in the active venv, restart.
+ - "model file was not found" - check that `multi-agent-backend/models/` is in your
+-  checkout (it is stored with Git, 45 MB) or set `AGENTS_DIR`.
+-- `--reload` restarts the backend on every code change and will reload the model;
+-  drop `--reload` if that is annoying while testing the model.
++  checkout (the two `.pth` files are stored with Git) or set `AGENTS_DIR`.
++- Change detection says the images must share the same "pixel grid" - both GeoTIFFs
++  must cover exactly the same area (same size, CRS and transform).
++- `--reload` restarts the backend on every code change and reloads the models;
++  drop `--reload` if that is annoying while testing.
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 4cdd08f..584da84 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -12,7 +12,7 @@ from app.errors import (
+ )
+ from app import db
+ from app.dependencies import require_user
+-from app.routes import analysis, auth, change_detection, health, imagery, reports, search
++from app.routes import ai, auth, change_detection, health, imagery, reports, search
+ 
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+@@ -40,6 +40,6 @@ app.include_router(auth.router)
+ login_required = [Depends(require_user)]
+ app.include_router(search.router, dependencies=login_required)
+ app.include_router(imagery.router, dependencies=login_required)
+-app.include_router(analysis.router, dependencies=login_required)
++app.include_router(ai.router, dependencies=login_required)
+ app.include_router(change_detection.router, dependencies=login_required)
+ app.include_router(reports.router, dependencies=login_required)
+diff --git a/backend/app/models/ai.py b/backend/app/models/ai.py
+new file mode 100644
+index 0000000..7eb1575
+--- /dev/null
++++ b/backend/app/models/ai.py
+@@ -0,0 +1,83 @@
++from pydantic import BaseModel
++
++
++class SizePx(BaseModel):
++    width: int
++    height: int
++
++
++class ModelAccuracy(BaseModel):
++    # Measured by the team on held-out cities (OSCD test set); None if the file is missing.
++    f1: float | None = None
++    iou: float | None = None
++    precision: float | None = None
++    recall: float | None = None
++
++
++class ChangeModelResult(BaseModel):
++    method: str
++    model: str
++    threshold: float
++    image_size: SizePx
++    preview_size: SizePx
++    total_pixels: int
++    changed_pixels: int
++    changed_percent: float
++    change_level: str
++    change_level_label: str
++    mean_probability: float
++    accuracy: ModelAccuracy
++    warnings: list[str]
++    disclaimer: str
++    filenames: list[str]
++    # PNG data URLs, both drawn at preview_size: the later image in true colour,
++    # and a transparent layer with the changed pixels in red.
++    preview: str
++    overlay: str
++
++
++class SatelliteProduct(BaseModel):
++    product_id: str | None
++    acquisition_date: str | None
++    cloud_cover_percent: float | None
++    satellite: str | None
++    bbox: list[float] | None
++    thumbnail: str | None  # https link, when the catalogue offers one
++    asset_count: int
++
++
++class SatelliteSearchParameters(BaseModel):
++    bbox: list[float]
++    start_date: str
++    end_date: str
++    max_cloud_cover: float
++    limit: int
++
++
++class SatelliteSearchResult(BaseModel):
++    satellite: str
++    collection: str
++    parameters: SatelliteSearchParameters
++    total_results: int
++    products: list[SatelliteProduct]
++    message: str
++    disclaimer: str
++
++
++class AiResponse(BaseModel):
++    task: str  # land_use, change_detection or satellite_search
++    agent: str  # which agent the coordinator chose
++    result: dict
++
++
++class AgentStatus(BaseModel):
++    task: str
++    agent: str
++    ready: bool
++    model_loaded: bool
++    device: str | None = None
++    message: str
++
++
++class AiStatus(BaseModel):
++    agents: list[AgentStatus]
+diff --git a/backend/app/models/analysis.py b/backend/app/models/analysis.py
+index f02c3c7..434953e 100644
+--- a/backend/app/models/analysis.py
++++ b/backend/app/models/analysis.py
+@@ -33,15 +33,3 @@ class LandUseResponse(BaseModel):
+     summary: str
+     warnings: list[str]
+     disclaimer: str
+-
+-
+-class AgentStatus(BaseModel):
+-    name: str
+-    connected: bool
+-    model_loaded: bool
+-    device: str | None = None
+-    message: str
+-
+-
+-class AnalysisStatus(BaseModel):
+-    land_use: AgentStatus
+diff --git a/backend/app/routes/ai.py b/backend/app/routes/ai.py
+new file mode 100644
+index 0000000..33fade6
+--- /dev/null
++++ b/backend/app/routes/ai.py
+@@ -0,0 +1,38 @@
++from fastapi import APIRouter, File, Form, UploadFile
++
++from app.models.ai import AiResponse, AiStatus
++from app.services import coordinator
++
++router = APIRouter(prefix="/api/ai", tags=["ai"])
++
++
++@router.post("/analyze", response_model=AiResponse)
++async def analyze(
++    task: str = Form(..., description="land_use, change_detection or satellite_search"),
++    # land_use
++    image: UploadFile | None = File(None, description="land_use: satellite image (JPG, PNG, WEBP, TIFF)"),
++    analysis_type: str | None = Form(None, description="land_use: land-cover, water or vegetation"),
++    # change_detection
++    date1: UploadFile | None = File(None, description="change_detection: earlier 13-band GeoTIFF"),
++    date2: UploadFile | None = File(None, description="change_detection: later 13-band GeoTIFF"),
++    threshold: str | None = Form(None, description="change_detection: 0-1, default 0.5"),
++    # satellite_search
++    bbox: str | None = Form(None, description="satellite_search: west,south,east,north"),
++    start_date: str | None = Form(None, description="satellite_search: YYYY-MM-DD"),
++    end_date: str | None = Form(None, description="satellite_search: YYYY-MM-DD"),
++    max_cloud_cover: str | None = Form(None, description="satellite_search: 0-100, default 20"),
++    limit: str | None = Form(None, description="satellite_search: 1-50, default 10"),
++):
++    """One entry point for all AI work. The coordinator sends it to the right agent."""
++    form = {
++        "analysis_type": analysis_type, "threshold": threshold, "bbox": bbox,
++        "start_date": start_date, "end_date": end_date,
++        "max_cloud_cover": max_cloud_cover, "limit": limit,
++    }
++    return await coordinator.dispatch(task, form, {"image": image, "date1": date1, "date2": date2})
++
++
++@router.get("/status", response_model=AiStatus)
++async def status():
++    """Which agents are ready (used by the pages to show 'Model ready')."""
++    return await coordinator.status()
+diff --git a/backend/app/routes/analysis.py b/backend/app/routes/analysis.py
+deleted file mode 100644
+index 02d9871..0000000
+--- a/backend/app/routes/analysis.py
++++ /dev/null
+@@ -1,29 +0,0 @@
+-import os
+-
+-from fastapi import APIRouter, File, Form, UploadFile
+-
+-from app.errors import ApiError
+-from app.models.analysis import AnalysisStatus, LandUseResponse
+-from app.services import analysis as service
+-
+-router = APIRouter(prefix="/api/analysis", tags=["satellite-analysis"])
+-
+-
+-@router.post("/land-use", response_model=LandUseResponse)
+-async def land_use(
+-    image: UploadFile | None = File(None, description="Satellite image (JPG, PNG, WEBP or TIFF)"),
+-    analysis_type: str = Form("land-cover", description="land-cover, water or vegetation"),
+-):
+-    """Classify one satellite image with the land-use model."""
+-    kind = service.validate_analysis_type(analysis_type)
+-    if image is None or not image.filename:
+-        raise ApiError("Upload a satellite image first.", 422)
+-    data = await service.read_upload(image)
+-    filename = os.path.basename(image.filename.replace("\\", "/"))[:120] or "satellite_image"
+-    return await service.classify(data, filename, kind)
+-
+-
+-@router.get("/status", response_model=AnalysisStatus)
+-async def status():
+-    """Is the model service running? Used by the page to show 'Connected'."""
+-    return await service.status()
+diff --git a/backend/app/services/agent_loader.py b/backend/app/services/agent_loader.py
+new file mode 100644
+index 0000000..71eb459
+--- /dev/null
++++ b/backend/app/services/agent_loader.py
+@@ -0,0 +1,101 @@
++"""Loads an agent from multi-agent-backend/ and keeps it for later requests.
++
++Each agent is a Python module with its model loaded at import time. The backend
++imports it on first use (so torch / rasterio are only needed then) and calls the
++agent's functions directly - no separate service.
++"""
++
++import importlib
++import importlib.util
++import sys
++import threading
++from pathlib import Path
++
++from app import config
++from app.errors import ApiError
++
++
++def installed(package: str) -> bool:
++    return importlib.util.find_spec(package) is not None
++
++
++class AgentHandle:
++    def __init__(self, label: str, module: str, model_file: str | None, needs: tuple[str, ...] = ()):
++        self.label = label
++        self.module_name = module
++        self.model_file = Path("models") / model_file if model_file else None
++        self.needs = needs  # python packages that must be installed
++        self._lock = threading.Lock()
++        self._module = None
++
++    def reset(self) -> None:
++        self._module = None
++
++    def model_path(self) -> Path | None:
++        return Path(config.AGENTS_DIR) / self.model_file if self.model_file else None
++
++    def missing_package(self) -> str | None:
++        for package in self.needs:
++            if not installed(package):
++                return package
++        return None
++
++    def _check(self) -> None:
++        missing = self.missing_package()
++        if missing:
++            raise ApiError(
++                f"The {self.label} needs the '{missing}' package. Run: pip install -r "
++                "requirements.txt in the backend folder, then restart the backend.",
++                503,
++            )
++        path = self.model_path()
++        if path is not None and not path.is_file():
++            raise ApiError(
++                f"The {self.label} model file was not found at {path}. "
++                "Check AGENTS_DIR in backend/.env.",
++                503,
++            )
++
++    def load(self):
++        """The imported agent module. Raises ApiError when it cannot be used."""
++        if self._module is not None:
++            return self._module
++        with self._lock:
++            if self._module is not None:
++                return self._module
++            self._check()
++            agents_dir = str(Path(config.AGENTS_DIR))
++            if agents_dir not in sys.path:
++                sys.path.insert(0, agents_dir)
++            try:
++                module = importlib.import_module(self.module_name)
++            except Exception:
++                raise ApiError(f"The {self.label} could not be started. Check the backend log.", 503)
++            if self.model_file is not None and not _model_ready(module):
++                raise ApiError(f"The {self.label} model could not be loaded. Check the backend log.", 503)
++            self._module = module
++            return module
++
++    def info(self) -> dict:
++        """What can be said without loading the model."""
++        if self._module is not None:
++            device = getattr(self._module, "DEVICE", None)
++            return {"ready": True, "loaded": True, "device": str(device) if device else None, "message": "Ready."}
++        missing = self.missing_package()
++        if missing:
++            return {"ready": False, "loaded": False, "device": None,
++                    "message": f"The '{missing}' package is not installed (pip install -r requirements.txt)."}
++        path = self.model_path()
++        if path is not None and not path.is_file():
++            return {"ready": False, "loaded": False, "device": None,
++                    "message": "The model file was not found (check AGENTS_DIR)."}
++        if self.model_file is None:
++            return {"ready": True, "loaded": True, "device": None, "message": "Ready."}
++        return {"ready": True, "loaded": False, "device": None, "message": "Ready. The model loads on first use."}
++
++
++def _model_ready(module) -> bool:
++    # land-use agent: MODEL_LOADED flag; change-detection agent: `model` is not None
++    if hasattr(module, "MODEL_LOADED"):
++        return bool(module.MODEL_LOADED)
++    return getattr(module, "model", None) is not None
+diff --git a/backend/app/services/analysis.py b/backend/app/services/analysis.py
+index 7774480..1941f52 100644
+--- a/backend/app/services/analysis.py
++++ b/backend/app/services/analysis.py
+@@ -15,8 +15,6 @@ from starlette.concurrency import run_in_threadpool
+ from app.config import ANALYSIS_MAX_UPLOAD_MB
+ from app.errors import ApiError
+ from app.models.analysis import (
+-    AgentStatus,
+-    AnalysisStatus,
+     Focus,
+     ImageSize,
+     LandUseResponse,
+@@ -189,16 +187,3 @@ async def classify(data: bytes, filename: str, kind: str) -> LandUseResponse:
+     _, width, height = check_image(data)
+     raw = await run_in_threadpool(land_use_agent.predict, data)
+     return build_response(raw, kind, filename, width, height)
+-
+-
+-async def status() -> AnalysisStatus:
+-    info = await run_in_threadpool(land_use_agent.info)
+-    return AnalysisStatus(
+-        land_use=AgentStatus(
+-            name="Land-use classifier",
+-            connected=info["ready"],
+-            model_loaded=info["loaded"],
+-            device=info["device"],
+-            message=info["message"],
+-        )
+-    )
+diff --git a/backend/app/services/change_agent.py b/backend/app/services/change_agent.py
+new file mode 100644
+index 0000000..08dae8a
+--- /dev/null
++++ b/backend/app/services/change_agent.py
+@@ -0,0 +1,172 @@
++"""The change-detection agent (Siamese U-Net on two 13-band Sentinel-2 GeoTIFFs),
++run inside this backend. The agent's own code reads the rasters and runs the
++model; this module checks the inputs the same way the agent does, turns the
++answer into pictures a browser can show, and adds plain-language notes."""
++
++import base64
++import io
++import json
++from pathlib import Path
++
++import numpy as np
++from fastapi import HTTPException
++from PIL import Image
++
++from app import config
++from app.errors import ApiError
++from app.models.ai import ChangeModelResult, ModelAccuracy, SizePx
++from app.services import change_detection as pixel
++from app.services.agent_loader import AgentHandle
++
++handle = AgentHandle(
++    "change-detection model",
++    "agents.change_detection_agent.main",
++    "geoguard_siamese_unet_oscd.pth",
++    needs=("torch", "rasterio", "numpy"),
++)
++
++PREVIEW_SIDE = 1024
++TRUE_COLOUR = (3, 2, 1)  # B04, B03, B02 in the agent's 13-band order
++MAX_UPLOAD_MB = 150
++DEFAULT_THRESHOLD = 0.5
++DISCLAIMER = (
++    "This is a Siamese U-Net trained on the OSCD urban-change data set. It marks pixels "
++    "that look changed between the two dates; it does not say why they changed, and it "
++    "must be checked before any real decision."
++)
++
++
++def reset() -> None:
++    handle.reset()
++
++
++def info() -> dict:
++    return handle.info()
++
++
++def validate_threshold(value) -> float:
++    try:
++        number = float(DEFAULT_THRESHOLD if value in (None, "") else value)
++    except (TypeError, ValueError):
++        raise ApiError("The threshold must be a number between 0 and 1.", 422)
++    if not 0 < number < 1:
++        raise ApiError("The threshold must be greater than 0 and less than 1.", 422)
++    return round(number, 3)
++
++
++def check_filename(name: str, label: str) -> None:
++    if Path(name or "").suffix.lower() not in {".tif", ".tiff"}:
++        raise ApiError(f"The {label} image must be a .tif or .tiff GeoTIFF file.", 422)
++
++
++def _accuracy() -> ModelAccuracy:
++    path = Path(config.AGENTS_DIR) / "models" / "geoguard_change_detection_test_results.json"
++    try:
++        data = json.loads(path.read_text(encoding="utf-8"))
++        return ModelAccuracy(**{k: round(float(data[k]), 3) for k in ("f1", "iou", "precision", "recall")})
++    except Exception:
++        return ModelAccuracy()
++
++
++def _data_url(image: Image.Image) -> str:
++    buffer = io.BytesIO()
++    image.save(buffer, format="PNG", optimize=True)
++    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
++
++
++def _true_colour(image: np.ndarray) -> Image.Image:
++    """The later scene as an ordinary picture (stretched so it is not too dark)."""
++    rgb = image[:, :, list(TRUE_COLOUR)].astype(np.float32)
++    low, high = np.percentile(rgb, (2, 98))
++    if high - low < 1e-6:
++        high = low + 1e-6
++    rgb = np.clip((rgb - low) / (high - low), 0, 1)
++    return Image.fromarray((rgb * 255).astype(np.uint8), mode="RGB")
++
++
++def _agent_error(problem: HTTPException) -> ApiError:
++    detail = problem.detail if isinstance(problem.detail, str) else ""
++    if problem.status_code in (400, 413):
++        return ApiError(detail[:300] or "The images could not be analysed.", 422 if problem.status_code == 400 else 413)
++    return ApiError("The change-detection analysis failed. Please try again later.", 502)
++
++
++def analyze(first: bytes, first_name: str, second: bytes, second_name: str, threshold: float) -> dict:
++    """Blocking (run it in a worker thread). Returns ChangeModelResult as a dict."""
++    check_filename(first_name, "earlier")
++    check_filename(second_name, "later")
++    module = handle.load()
++    try:
++        image1, meta1 = module.read_multiband_geotiff(first, first_name)
++        image2, meta2 = module.read_multiband_geotiff(second, second_name)
++    except HTTPException as problem:
++        raise _agent_error(problem)
++    except Exception:
++        raise ApiError("The GeoTIFF files could not be read.", 422)
++
++    # The same checks the agent's own endpoint makes.
++    if (meta1["height"], meta1["width"]) != (meta2["height"], meta2["width"]):
++        raise ApiError(
++            "The two images must have identical dimensions. "
++            f"Earlier: {meta1['height']}x{meta1['width']}; later: {meta2['height']}x{meta2['width']}.",
++            422,
++        )
++    if meta1["crs"] != meta2["crs"]:
++        raise ApiError("The two images must use the same coordinate reference system (CRS).", 422)
++    if meta1["transform"] != meta2["transform"]:
++        raise ApiError(
++            "The two images must cover exactly the same area with the same pixel grid. "
++            "Reproject and align them before uploading.",
++            422,
++        )
++
++    try:
++        mask, probabilities = module.predict_change(image1, image2, threshold)
++    except Exception:
++        raise ApiError("The change-detection analysis failed. Please try again later.", 502)
++
++    height, width = mask.shape
++    total = int(mask.size)
++    changed = int(mask.sum())
++    percent = round(changed / total * 100, 3)
++    level, label = pixel._level(percent)
++
++    preview = _true_colour(image2)
++    changed_layer = Image.fromarray((mask * 255).astype(np.uint8), mode="L")
++    scale = PREVIEW_SIDE / max(width, height)
++    if scale < 1:
++        size = (max(1, round(width * scale)), max(1, round(height * scale)))
++        preview = preview.resize(size, Image.Resampling.BILINEAR)
++        changed_layer = changed_layer.resize(size, Image.Resampling.NEAREST)
++    overlay = Image.new("RGBA", changed_layer.size, (0, 0, 0, 0))
++    overlay.paste(Image.new("RGBA", changed_layer.size, pixel.OVERLAY_COLOR), mask=changed_layer)
++
++    accuracy = _accuracy()
++    warnings = []
++    if accuracy.f1 is not None:
++        warnings.append(
++            f"On the team's held-out test cities this model scored F1 {accuracy.f1:g} and "
++            f"IoU {accuracy.iou:g}, so it misses some changes and flags some that are not real."
++        )
++    if min(width, height) < 64:
++        warnings.append("The images are very small, so the result may be unreliable.")
++
++    return ChangeModelResult(
++        method="Siamese U-Net (13-band Sentinel-2)",
++        model="GeoGuard Siamese U-Net",
++        threshold=threshold,
++        image_size=SizePx(width=width, height=height),
++        preview_size=SizePx(width=preview.width, height=preview.height),
++        total_pixels=total,
++        changed_pixels=changed,
++        changed_percent=percent,
++        change_level=level,
++        change_level_label=label,
++        mean_probability=round(float(probabilities.mean()), 4),
++        accuracy=accuracy,
++        warnings=warnings,
++        disclaimer=DISCLAIMER,
++        filenames=[first_name, second_name],
++        preview=_data_url(preview),
++        overlay=_data_url(overlay),
++    ).model_dump()
+diff --git a/backend/app/services/coordinator.py b/backend/app/services/coordinator.py
+new file mode 100644
+index 0000000..0f5abc2
+--- /dev/null
++++ b/backend/app/services/coordinator.py
+@@ -0,0 +1,89 @@
++"""The coordinator: receives one AI request and hands it to the right agent.
++
++It picks the agent from the request's `task` and returns that agent's result in
++one common envelope. Routing is plain code (no language model, no API key).
++
++    task = land_use          -> Land-use Classification Agent  (EuroSAT ResNet18)
++    task = change_detection  -> Change Detection Agent         (Siamese U-Net)
++    task = satellite_search  -> Satellite Data Agent           (Copernicus catalogue)
++"""
++
++import os
++
++from fastapi import UploadFile
++from starlette.concurrency import run_in_threadpool
++
++from app.errors import ApiError
++from app.models.ai import AgentStatus, AiResponse, AiStatus
++from app.services import analysis, change_agent, land_use_agent, satellite_agent
++
++AGENTS = {
++    "land_use": ("Land-use Classification Agent", land_use_agent),
++    "change_detection": ("Change Detection Agent", change_agent),
++    "satellite_search": ("Satellite Data Agent", satellite_agent),
++}
++CHANGE_MAX_BYTES = change_agent.MAX_UPLOAD_MB * 1024 * 1024
++
++
++def _name(upload: UploadFile, fallback: str) -> str:
++    return os.path.basename((upload.filename or fallback).replace("\\", "/"))[:120] or fallback
++
++
++async def _read_large(upload: UploadFile | None, label: str) -> tuple[bytes, str]:
++    if upload is None or not upload.filename:
++        raise ApiError("Upload both the earlier and later GeoTIFF images.", 422)
++    data = await upload.read(CHANGE_MAX_BYTES + 1)
++    if len(data) > CHANGE_MAX_BYTES:
++        raise ApiError(f"The {label} image is too large. The limit is {change_agent.MAX_UPLOAD_MB} MB per image.", 413)
++    if not data:
++        raise ApiError(f"The {label} image file is empty.", 422)
++    return data, _name(upload, label)
++
++
++async def dispatch(task: str, form: dict, files: dict) -> AiResponse:
++    """`form` holds the text fields and `files` the uploads of the request."""
++    task = (task or "").strip().lower()
++    if task not in AGENTS:
++        raise ApiError("Unknown task. Use land_use, change_detection or satellite_search.", 422)
++    agent_name = AGENTS[task][0]
++
++    if task == "land_use":
++        kind = analysis.validate_analysis_type(form.get("analysis_type"))
++        image = files.get("image")
++        if image is None or not image.filename:
++            raise ApiError("Upload a satellite image first.", 422)
++        data = await analysis.read_upload(image)
++        result = await analysis.classify(data, _name(image, "satellite_image"), kind)
++        return AiResponse(task=task, agent=agent_name, result=result.model_dump())
++
++    if task == "change_detection":
++        first = files.get("date1")
++        second = files.get("date2")
++        if first is None or second is None or not first.filename or not second.filename:
++            raise ApiError("Upload both the earlier and later GeoTIFF images.", 422)
++        threshold = change_agent.validate_threshold(form.get("threshold"))
++        change_agent.check_filename(first.filename, "earlier")
++        change_agent.check_filename(second.filename, "later")
++        data1, name1 = await _read_large(first, "earlier")
++        data2, name2 = await _read_large(second, "later")
++        result = await run_in_threadpool(change_agent.analyze, data1, name1, data2, name2, threshold)
++        return AiResponse(task=task, agent=agent_name, result=result)
++
++    result = await satellite_agent.search(
++        form.get("bbox"), form.get("start_date"), form.get("end_date"),
++        form.get("max_cloud_cover"), form.get("limit"),
++    )
++    return AiResponse(task=task, agent=agent_name, result=result)
++
++
++async def status() -> AiStatus:
++    agents = []
++    for task, (name, module) in AGENTS.items():
++        info = await run_in_threadpool(module.info)
++        agents.append(
++            AgentStatus(
++                task=task, agent=name, ready=info["ready"], model_loaded=info["loaded"],
++                device=info["device"], message=info["message"],
++            )
++        )
++    return AiStatus(agents=agents)
+diff --git a/backend/app/services/land_use_agent.py b/backend/app/services/land_use_agent.py
+index 08f07f4..bf28d6a 100644
+--- a/backend/app/services/land_use_agent.py
++++ b/backend/app/services/land_use_agent.py
+@@ -1,79 +1,29 @@
+-"""The land-use agent (EuroSAT ResNet18), run inside this backend.
+-
+-The agent code lives in multi-agent-backend/agents/land_use_agent/. This module
+-imports it once, on first use, and calls its prediction function directly - there
+-is no separate service to start. torch is only imported then, so the rest of the
+-backend works (and starts fast) even on a machine without torch.
+-"""
+-
+-import importlib
+-import importlib.util
+-import sys
+-import threading
+-from pathlib import Path
++"""The land-use agent (EuroSAT ResNet18), run inside this backend."""
+ 
+ from fastapi import HTTPException
+ 
+-from app import config
+ from app.errors import ApiError
++from app.services.agent_loader import AgentHandle
+ 
+-AGENT_MODULE = "agents.land_use_agent.main"
+-MODEL_FILE = Path("models") / "geoguard_eurosat_resnet18_best.pth"
+-
+-_lock = threading.Lock()
+-_module = None  # the loaded agent module
++handle = AgentHandle(
++    "land-use model",
++    "agents.land_use_agent.main",
++    "geoguard_eurosat_resnet18_best.pth",
++    needs=("torch", "torchvision"),
++)
+ 
+ 
+ def reset() -> None:
+-    """Forget the loaded agent (used by tests)."""
+-    global _module
+-    _module = None
+-
+-
+-def torch_installed() -> bool:
+-    return importlib.util.find_spec("torch") is not None
+-
+-
+-def model_path() -> Path:
+-    return Path(config.AGENTS_DIR) / MODEL_FILE
++    handle.reset()
+ 
+ 
+-def load():
+-    """Import the agent (loads the model the first time). Raises ApiError if unavailable."""
+-    global _module
+-    if _module is not None:
+-        return _module
+-    with _lock:
+-        if _module is not None:
+-            return _module
+-        if not torch_installed():
+-            raise ApiError(
+-                "The land-use model needs PyTorch. Run: pip install -r requirements.txt "
+-                "in the backend folder, then restart the backend.",
+-                503,
+-            )
+-        if not model_path().is_file():
+-            raise ApiError(
+-                f"The land-use model file was not found at {model_path()}. "
+-                "Check AGENTS_DIR in backend/.env.",
+-                503,
+-            )
+-        agents_dir = str(Path(config.AGENTS_DIR))
+-        if agents_dir not in sys.path:
+-            sys.path.insert(0, agents_dir)
+-        try:
+-            module = importlib.import_module(AGENT_MODULE)
+-        except Exception:
+-            raise ApiError("The land-use agent could not be started. Check the backend log.", 503)
+-        if not getattr(module, "MODEL_LOADED", False):
+-            raise ApiError("The land-use model could not be loaded. Check the backend log.", 503)
+-        _module = module
+-        return module
++def model_path():
++    return handle.model_path()
+ 
+ 
+ def predict(image_bytes: bytes) -> dict:
+     """Run the agent on one image (blocking: call it from a worker thread)."""
+-    module = load()
++    module = handle.load()
+     try:
+         return module.perform_prediction(image_bytes)
+     except HTTPException as problem:  # the agent reports bad input this way
+@@ -86,15 +36,4 @@ def predict(image_bytes: bytes) -> dict:
+ 
+ 
+ def info() -> dict:
+-    """What can be said about the agent without loading the model."""
+-    if _module is not None:
+-        return {"ready": True, "loaded": True, "device": str(getattr(_module, "DEVICE", "")) or None,
+-                "message": "Ready."}
+-    if not torch_installed():
+-        return {"ready": False, "loaded": False, "device": None,
+-                "message": "PyTorch is not installed in the backend (pip install -r requirements.txt)."}
+-    if not model_path().is_file():
+-        return {"ready": False, "loaded": False, "device": None,
+-                "message": "The land-use model file was not found (check AGENTS_DIR)."}
+-    return {"ready": True, "loaded": False, "device": None,
+-            "message": "Ready. The model loads on first use."}
++    return handle.info()
+diff --git a/backend/app/services/satellite_agent.py b/backend/app/services/satellite_agent.py
+new file mode 100644
+index 0000000..35d4fdd
+--- /dev/null
++++ b/backend/app/services/satellite_agent.py
+@@ -0,0 +1,141 @@
++"""The satellite-data agent: searches the Copernicus Sentinel-2 catalogue (STAC).
++
++The agent's own code (multi-agent-backend/agents/satellite_data_agent) makes the
++request to Copernicus; this module validates what the user typed, calls it and
++returns a short, safe list of products. No satellite image files are downloaded."""
++
++from datetime import date
++
++from fastapi import HTTPException
++
++from app.errors import ApiError
++from app.models.ai import (
++    SatelliteProduct,
++    SatelliteSearchParameters,
++    SatelliteSearchResult,
++)
++from app.services.agent_loader import AgentHandle
++
++handle = AgentHandle("satellite search", "agents.satellite_data_agent.main", None)
++
++SENTINEL2_START = date(2015, 6, 23)
++MAX_BBOX_DEGREES = 5.0
++DISCLAIMER = (
++    "These are catalogue entries (product details and links) from the Copernicus Data "
++    "Space Ecosystem. No satellite image files have been downloaded or analysed."
++)
++
++
++def reset() -> None:
++    handle.reset()
++
++
++def info() -> dict:
++    return handle.info()
++
++
++def parse_bbox(value: str | None) -> list[float]:
++    try:
++        parts = [float(p) for p in (value or "").split(",")]
++    except ValueError:
++        parts = []
++    if len(parts) != 4:
++        raise ApiError("Give the area as four numbers: west, south, east, north (comma separated).", 422)
++    west, south, east, north = parts
++    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
++        raise ApiError("The area is not valid: west must be less than east and south less than north.", 422)
++    if east - west > MAX_BBOX_DEGREES or north - south > MAX_BBOX_DEGREES:
++        raise ApiError(f"The area is too large. Keep it within {MAX_BBOX_DEGREES:g} degrees in each direction.", 422)
++    return [round(v, 6) for v in parts]
++
++
++def parse_day(value: str | None, label: str) -> date:
++    try:
++        return date.fromisoformat((value or "").strip())
++    except ValueError:
++        raise ApiError(f"Enter the {label} date as YYYY-MM-DD.", 422)
++
++
++def validate(bbox, start, end, cloud, limit):
++    bbox = parse_bbox(bbox)
++    first, last = parse_day(start, "start"), parse_day(end, "end")
++    if first > last:
++        raise ApiError("The start date must be on or before the end date.", 422)
++    if last < SENTINEL2_START:
++        raise ApiError("Sentinel-2 data starts in June 2015. Choose later dates.", 422)
++    if first > date.today():
++        raise ApiError("The start date is in the future.", 422)
++    try:
++        cloud = float(20 if cloud in (None, "") else cloud)
++        limit = int(10 if limit in (None, "") else limit)
++    except (TypeError, ValueError):
++        raise ApiError("Maximum cloud cover and the result limit must be numbers.", 422)
++    if not 0 <= cloud <= 100:
++        raise ApiError("Maximum cloud cover must be between 0 and 100.", 422)
++    if not 1 <= limit <= 50:
++        raise ApiError("The result limit must be between 1 and 50.", 422)
++    return bbox, first, last, cloud, limit
++
++
++def _thumbnail(assets: dict) -> str | None:
++    for name, asset in (assets or {}).items():
++        if not isinstance(asset, dict):
++            continue
++        roles = asset.get("roles") or []
++        if name.lower() in ("thumbnail", "quicklook", "preview") or "thumbnail" in roles:
++            href = asset.get("href")
++            if isinstance(href, str) and href.startswith("https://"):
++                return href
++    return None
++
++
++def _number(value):
++    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
++
++
++def _product(item: dict) -> SatelliteProduct:
++    bbox = item.get("bbox")
++    return SatelliteProduct(
++        product_id=item.get("product_id") if isinstance(item.get("product_id"), str) else None,
++        acquisition_date=item.get("acquisition_date") if isinstance(item.get("acquisition_date"), str) else None,
++        cloud_cover_percent=_number(item.get("cloud_cover_percent")),
++        satellite=item.get("satellite") if isinstance(item.get("satellite"), str) else None,
++        bbox=[float(v) for v in bbox] if isinstance(bbox, list) and all(_number(v) is not None for v in bbox) else None,
++        thumbnail=_thumbnail(item.get("assets")),
++        asset_count=len(item.get("assets") or {}),
++    )
++
++
++async def search(bbox, start, end, cloud, limit) -> dict:
++    bbox, first, last, cloud, limit = validate(bbox, start, end, cloud, limit)
++    module = handle.load()
++    request = module.SatelliteSearchRequest(
++        bbox=bbox, start_date=first, end_date=last, max_cloud_cover=cloud, limit=limit
++    )
++    try:
++        raw = await module.search_satellite(request)
++    except HTTPException as problem:
++        if problem.status_code == 504:
++            raise ApiError("The Copernicus catalogue took too long to answer. Please try again.", 504)
++        if problem.status_code == 503:
++            raise ApiError("Could not connect to the Copernicus catalogue. Check your internet connection.", 503)
++        raise ApiError("The Copernicus catalogue returned an error. Please try again later.", 502)
++    except Exception:
++        raise ApiError("The satellite search failed. Please try again later.", 502)
++
++    try:
++        products = [_product(item) for item in raw["satellite_images"] if isinstance(item, dict)]
++    except (KeyError, TypeError):
++        raise ApiError("The satellite search service sent an unexpected answer.", 502)
++    return SatelliteSearchResult(
++        satellite="Sentinel-2",
++        collection=str(raw.get("collection") or "sentinel-2-l2a"),
++        parameters=SatelliteSearchParameters(
++            bbox=bbox, start_date=first.isoformat(), end_date=last.isoformat(),
++            max_cloud_cover=cloud, limit=limit,
++        ),
++        total_results=len(products),
++        products=products,
++        message="Satellite catalogue search completed." if products else "No matching satellite products were found.",
++        disclaimer=DISCLAIMER,
++    ).model_dump()
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index c9f51f1..aadd826 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -29,3 +29,4 @@ websockets==17.4
+ numpy>=1.26
+ torch>=2.4,<3
+ torchvision>=0.19,<1
++rasterio>=1.3,<2
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index 215ea3d..9d05409 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
+ 
+ from app import config, db
+ from app.main import app
+-from app.services import auth, geocoding, imagery, land_use_agent
++from app.services import auth, change_agent, geocoding, imagery, land_use_agent, satellite_agent
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -106,9 +106,11 @@ def fake_nominatim(monkeypatch):
+ @pytest.fixture(autouse=True)
+ def isolated_land_use_agent():
+     """No test loads the real model unless it asks for it."""
+-    land_use_agent.reset()
++    for agent in (land_use_agent, change_agent, satellite_agent):
++        agent.reset()
+     yield
+-    land_use_agent.reset()
++    for agent in (land_use_agent, change_agent, satellite_agent):
++        agent.reset()
+ 
+ 
+ @pytest.fixture
+@@ -124,7 +126,7 @@ def fake_land_use(monkeypatch):
+             calls.append(image_bytes)
+             return perform(image_bytes)
+ 
+-        land_use_agent._module = SimpleNamespace(
++        land_use_agent.handle._module = SimpleNamespace(
+             perform_prediction=recording, MODEL_LOADED=True, DEVICE="cpu"
+         )
+         return calls
+diff --git a/backend/tests/test_agents_real.py b/backend/tests/test_agents_real.py
+new file mode 100644
+index 0000000..f9de2ef
+--- /dev/null
++++ b/backend/tests/test_agents_real.py
+@@ -0,0 +1,137 @@
++"""Runs the REAL change-detection model and the real satellite agent code.
++Skipped when torch / rasterio or the model files are not available."""
++
++import io
++from types import SimpleNamespace
++
++import httpx
++import pytest
++
++from app.services import change_agent, satellite_agent
++
++np = pytest.importorskip("numpy")
++pytest.importorskip("torch", reason="torch is not installed")
++rasterio = pytest.importorskip("rasterio", reason="rasterio is not installed")
++
++from rasterio.transform import from_origin  # noqa: E402
++
++URL = "/api/ai/analyze"
++
++needs_model = pytest.mark.skipif(
++    not (change_agent.handle.model_path() and change_agent.handle.model_path().is_file()),
++    reason="model file is not in the repository",
++)
++
++
++def geotiff(array, crs="EPSG:32646", origin=(500000, 2650000), size=10):
++    """array is (bands, height, width) of reflectance * 10000."""
++    buffer = io.BytesIO()
++    with rasterio.MemoryFile() as memory:
++        with memory.open(
++            driver="GTiff", height=array.shape[1], width=array.shape[2], count=array.shape[0],
++            dtype="uint16", crs=crs, transform=from_origin(origin[0], origin[1], size, size),
++        ) as dst:
++            dst.write(array.astype("uint16"))
++        buffer.write(memory.read())
++    return buffer.getvalue()
++
++
++def scene(seed, height=96, width=128, bands=13):
++    rng = np.random.default_rng(seed)
++    base = rng.integers(500, 3000, size=(bands, height, width))
++    return base
++
++
++@needs_model
++def test_real_change_model(client):
++    before = scene(1)
++    after = before.copy()
++    after[:, 20:60, 30:90] = 8000  # a bright block appears
++    files = {
++        "date1": ("before.tif", geotiff(before), "image/tiff"),
++        "date2": ("after.tif", geotiff(after), "image/tiff"),
++    }
++
++    response = client.post(URL, files=files, data={"task": "change_detection"})
++
++    assert response.status_code == 200, response.text
++    result = response.json()["result"]
++    assert result["image_size"] == {"width": 128, "height": 96}
++    assert result["total_pixels"] == 96 * 128
++    assert 0 <= result["changed_percent"] <= 100
++    assert result["accuracy"]["f1"] is not None
++    assert result["preview"].startswith("data:image/png;base64,")
++    assert client.get("/api/ai/status").json()["agents"][1]["model_loaded"] is True
++
++
++@needs_model
++def test_real_change_model_refuses_wrong_band_count(client):
++    files = {
++        "date1": ("a.tif", geotiff(scene(1, bands=3)), "image/tiff"),
++        "date2": ("b.tif", geotiff(scene(2, bands=3)), "image/tiff"),
++    }
++    response = client.post(URL, files=files, data={"task": "change_detection"})
++    assert response.status_code == 422
++    assert "3 bands" in response.json()["error"]
++
++
++@needs_model
++def test_real_change_model_refuses_misaligned_images(client):
++    files = {
++        "date1": ("a.tif", geotiff(scene(1)), "image/tiff"),
++        "date2": ("b.tif", geotiff(scene(2), origin=(900000, 2650000)), "image/tiff"),
++    }
++    response = client.post(URL, files=files, data={"task": "change_detection"})
++    assert response.status_code == 422
++    assert "pixel grid" in response.json()["error"]
++
++
++@needs_model
++def test_real_change_model_refuses_a_non_tiff(client):
++    files = {"date1": ("a.tif", b"not a tiff", "image/tiff"), "date2": ("b.tif", b"nope", "image/tiff")}
++    response = client.post(URL, files=files, data={"task": "change_detection"})
++    assert response.status_code == 422
++    assert "GeoTIFF" in response.json()["error"]
++
++
++# The satellite agent's own code, with Copernicus replaced by a fake server.
++FAKE_STAC = {
++    "type": "FeatureCollection",
++    "features": [{
++        "id": "S2B_TEST", "collection": "sentinel-2-l2a", "bbox": [90, 23, 91, 24],
++        "geometry": None,
++        "properties": {"datetime": "2024-01-20T04:30:00Z", "eo:cloud_cover": 4.5, "platform": "sentinel-2b"},
++        "assets": {"thumbnail": {"href": "https://example.test/t.jpg", "roles": ["thumbnail"], "type": "image/jpeg"}},
++    }],
++    "links": [],
++}
++
++
++def test_real_satellite_agent_code_with_a_fake_catalogue(client, monkeypatch):
++    seen = {}
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        import json
++        seen["body"] = json.loads(request.content)
++        return httpx.Response(200, json=FAKE_STAC)
++
++    module = satellite_agent.handle.load()
++    real_client = httpx.AsyncClient
++    monkeypatch.setattr(
++        module.httpx, "AsyncClient",
++        lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(handler)}),
++    )
++
++    response = client.post(URL, data={
++        "task": "satellite_search", "bbox": "90.2,23.6,90.6,24.0",
++        "start_date": "2024-01-01", "end_date": "2024-01-31", "max_cloud_cover": "15", "limit": "3",
++    })
++
++    assert response.status_code == 200, response.text
++    product = response.json()["result"]["products"][0]
++    assert product["product_id"] == "S2B_TEST" and product["cloud_cover_percent"] == 4.5
++    assert product["thumbnail"] == "https://example.test/t.jpg"
++    assert seen["body"]["collections"] == ["sentinel-2-l2a"]
++    assert seen["body"]["bbox"] == [90.2, 23.6, 90.6, 24.0]
++    assert seen["body"]["query"] == {"eo:cloud_cover": {"lte": 15.0}}
++    assert seen["body"]["limit"] == 3
+diff --git a/backend/tests/test_ai.py b/backend/tests/test_ai.py
+new file mode 100644
+index 0000000..f059766
+--- /dev/null
++++ b/backend/tests/test_ai.py
+@@ -0,0 +1,336 @@
++"""The coordinator (POST /api/ai/analyze) with the change-detection and satellite agents."""
++
++import base64
++import io
++from datetime import date, timedelta
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++from fastapi import HTTPException
++from PIL import Image
++
++from app.services import change_agent, coordinator, satellite_agent
++
++URL = "/api/ai/analyze"
++
++
++# ------------------------------------------------------------- coordinator
++def test_unknown_task(client):
++    response = client.post(URL, data={"task": "make_coffee"})
++    assert response.status_code == 422
++    assert "Unknown task" in response.json()["error"]
++
++
++def test_task_is_required(client):
++    response = client.post(URL, data={})
++    assert response.status_code == 422
++    assert "task" in response.json()["error"]
++
++
++def test_task_is_case_and_space_tolerant(client):
++    assert client.post(URL, data={"task": "  LAND_USE "}).status_code == 422  # reaches the land-use rules
++    assert "Upload a satellite image" in client.post(URL, data={"task": " Land_Use"}).json()["error"]
++
++
++def test_status_lists_the_three_agents(client):
++    body = client.get("/api/ai/status").json()
++    assert [(a["task"], a["agent"]) for a in body["agents"]] == [
++        ("land_use", "Land-use Classification Agent"),
++        ("change_detection", "Change Detection Agent"),
++        ("satellite_search", "Satellite Data Agent"),
++    ]
++
++
++def test_everything_needs_a_sign_in(anon_client):
++    for task in ("land_use", "change_detection", "satellite_search"):
++        assert anon_client.post(URL, data={"task": task}).status_code == 401
++    assert anon_client.get("/api/ai/status").status_code == 401
++
++
++# ------------------------------------------------------- change detection
++def tif(name="a.tif"):
++    return (name, b"GEOTIFF-BYTES", "image/tiff")
++
++
++def fake_change_agent(height=40, width=60, changed=600, crs="EPSG:32646", transform=("t",), second=None):
++    """A stand-in for the real agent module: no torch or rasterio needed."""
++    state = {"calls": []}
++    rng = np.random.default_rng(1)
++
++    def read(content, filename):
++        state["calls"].append(filename)
++        meta = {"height": height, "width": width, "crs": crs, "transform": transform}
++        if second and len(state["calls"]) == 2:
++            meta.update(second)
++        image = rng.random((meta["height"], meta["width"], 13)).astype(np.float32)
++        return image, meta
++
++    def predict(image1, image2, threshold):
++        mask = np.zeros(image1.shape[:2], dtype=np.uint8)
++        mask.flat[:changed] = 1
++        state["threshold"] = threshold
++        return mask, mask.astype(np.float32) * 0.9
++
++    module = SimpleNamespace(read_multiband_geotiff=read, predict_change=predict, model=object(), DEVICE="cpu")
++    change_agent.handle._module = module
++    return state
++
++
++def change_post(client, files=None, **form):
++    files = files or {"date1": tif("before.tif"), "date2": tif("after.tif")}
++    form.setdefault("task", "change_detection")
++    return client.post(URL, files=files, data=form)
++
++
++def test_change_detection_result(client):
++    state = fake_change_agent(height=40, width=60, changed=600)
++
++    response = change_post(client, threshold="0.6")
++
++    assert response.status_code == 200
++    body = response.json()
++    assert (body["task"], body["agent"]) == ("change_detection", "Change Detection Agent")
++    result = body["result"]
++    assert result["changed_pixels"] == 600 and result["total_pixels"] == 2400
++    assert result["changed_percent"] == 25.0
++    assert result["change_level"] == "significant"
++    assert result["threshold"] == 0.6 and state["threshold"] == 0.6
++    assert result["image_size"] == {"width": 60, "height": 40}
++    assert result["filenames"] == ["before.tif", "after.tif"]
++    assert state["calls"] == ["before.tif", "after.tif"]
++    assert "does not say why" in result["disclaimer"]
++    for key in ("preview", "overlay"):
++        assert result[key].startswith("data:image/png;base64,")
++        image = Image.open(io.BytesIO(base64.b64decode(result[key].split(",", 1)[1])))
++        assert image.size == (60, 40)
++    # the overlay is red only where the model marked change (first 600 pixels = first 10 rows)
++    overlay = Image.open(io.BytesIO(base64.b64decode(result["overlay"].split(",", 1)[1]))).convert("RGBA")
++    assert overlay.getpixel((5, 5))[3] > 0 and overlay.getpixel((5, 30))[3] == 0
++
++
++def test_large_rasters_get_a_smaller_preview(client):
++    fake_change_agent(height=2000, width=3000, changed=10)
++
++    result = change_post(client).json()["result"]
++
++    assert result["image_size"] == {"width": 3000, "height": 2000}
++    assert result["preview_size"] == {"width": 1024, "height": 683}
++
++
++def test_default_threshold(client):
++    state = fake_change_agent()
++    change_post(client)
++    assert state["threshold"] == 0.5
++
++
++@pytest.mark.parametrize("value", ["0", "1", "-0.2", "abc"])
++def test_bad_threshold(client, value):
++    fake_change_agent()
++    response = change_post(client, threshold=value)
++    assert response.status_code == 422
++    assert "threshold" in response.json()["error"]
++
++
++def test_both_images_are_needed(client):
++    fake_change_agent()
++    response = change_post(client, files={"date1": tif()})
++    assert response.status_code == 422
++    assert "both" in response.json()["error"].lower()
++
++
++def test_images_must_be_geotiffs(client):
++    fake_change_agent()
++    response = change_post(client, files={"date1": tif("a.png"), "date2": tif("b.tif")})
++    assert response.status_code == 422
++    assert ".tif" in response.json()["error"]
++
++
++@pytest.mark.parametrize("second, word", [
++    ({"height": 41}, "identical dimensions"),
++    ({"crs": "EPSG:4326"}, "coordinate reference system"),
++    ({"transform": ("other",)}, "same pixel grid"),
++])
++def test_images_must_line_up(client, second, word):
++    fake_change_agent(second=second)
++    response = change_post(client)
++    assert response.status_code == 422
++    assert word in response.json()["error"]
++
++
++def test_agent_complaint_about_the_file_is_shown(client):
++    def read(content, filename):
++        raise HTTPException(status_code=400, detail=f"{filename} contains 3 bands. The model requires exactly 13 bands")
++
++    change_agent.handle._module = SimpleNamespace(read_multiband_geotiff=read, predict_change=None, model=object())
++
++    response = change_post(client)
++
++    assert response.status_code == 422
++    assert "3 bands" in response.json()["error"]
++
++
++def test_model_crash_is_not_leaked(client):
++    def predict(*args):
++        raise RuntimeError("secret /srv/path")
++
++    fake_change_agent()
++    change_agent.handle._module.predict_change = predict
++
++    response = change_post(client)
++
++    assert response.status_code == 502
++    assert "secret" not in response.text
++
++
++def test_too_large_upload(client, monkeypatch):
++    fake_change_agent()
++    monkeypatch.setattr(coordinator, "CHANGE_MAX_BYTES", 5)
++    assert change_post(client).status_code == 413
++
++
++def test_empty_upload(client):
++    fake_change_agent()
++    files = {"date1": ("a.tif", b"", "image/tiff"), "date2": tif("b.tif")}
++    assert change_post(client, files=files).status_code == 422
++
++
++def test_change_model_unavailable_message(client, monkeypatch):
++    monkeypatch.setattr(change_agent.handle, "missing_package", lambda: "rasterio")
++    response = change_post(client)
++    assert response.status_code == 503
++    assert "rasterio" in response.json()["error"]
++
++
++# ---------------------------------------------------------- satellite search
++SEARCH = {
++    "task": "satellite_search",
++    "bbox": "90.2,23.6,90.6,24.0",
++    "start_date": "2024-01-01",
++    "end_date": "2024-01-31",
++}
++
++
++def fake_satellite(answer=None, error=None):
++    state = {"requests": []}
++
++    async def search_satellite(request):
++        state["requests"].append(request)
++        if error:
++            raise error
++        return answer if answer is not None else {
++            "collection": "sentinel-2-l2a",
++            "satellite_images": [
++                {
++                    "product_id": "S2B_MSIL2A_X",
++                    "acquisition_date": "2024-01-20T04:30:00Z",
++                    "cloud_cover_percent": 3.2,
++                    "satellite": "sentinel-2b",
++                    "bbox": [90.0, 23.0, 91.0, 24.0],
++                    "assets": {
++                        "B04": {"href": "s3://eodata/secret/B04.jp2", "roles": ["data"]},
++                        "thumbnail": {"href": "https://example.test/thumb.jpg", "roles": ["thumbnail"]},
++                    },
++                },
++                {
++                    "product_id": "S2A_MSIL2A_Y",
++                    "acquisition_date": "2024-01-10T04:30:00Z",
++                    "cloud_cover_percent": None,
++                    "satellite": "sentinel-2a",
++                    "bbox": None,
++                    "assets": {"thumbnail": {"href": "http://insecure.test/t.jpg", "roles": ["thumbnail"]}},
++                },
++            ],
++        }
++
++    satellite_agent.handle._module = SimpleNamespace(
++        SatelliteSearchRequest=lambda **kw: SimpleNamespace(**kw), search_satellite=search_satellite
++    )
++    return state
++
++
++def test_satellite_search(client):
++    state = fake_satellite()
++
++    response = client.post(URL, data={**SEARCH, "max_cloud_cover": "10", "limit": "5"})
++
++    assert response.status_code == 200
++    body = response.json()
++    assert (body["task"], body["agent"]) == ("satellite_search", "Satellite Data Agent")
++    result = body["result"]
++    assert result["total_results"] == 2
++    first, second = result["products"]
++    assert first["product_id"] == "S2B_MSIL2A_X" and first["cloud_cover_percent"] == 3.2
++    assert first["thumbnail"] == "https://example.test/thumb.jpg" and first["asset_count"] == 2
++    assert second["thumbnail"] is None  # only https links are passed on
++    assert "s3://" not in str(result)
++    assert result["parameters"] == {
++        "bbox": [90.2, 23.6, 90.6, 24.0], "start_date": "2024-01-01", "end_date": "2024-01-31",
++        "max_cloud_cover": 10.0, "limit": 5,
++    }
++    sent = state["requests"][0]
++    assert sent.bbox == [90.2, 23.6, 90.6, 24.0] and sent.max_cloud_cover == 10.0 and sent.limit == 5
++    assert sent.start_date == date(2024, 1, 1)
++    assert "No satellite image files" in result["disclaimer"]
++
++
++def test_satellite_search_defaults(client):
++    state = fake_satellite()
++    client.post(URL, data=SEARCH)
++    assert state["requests"][0].max_cloud_cover == 20.0 and state["requests"][0].limit == 10
++
++
++def test_satellite_search_no_results(client):
++    fake_satellite(answer={"collection": "sentinel-2-l2a", "satellite_images": []})
++    result = client.post(URL, data=SEARCH).json()["result"]
++    assert result["total_results"] == 0 and "No matching" in result["message"]
++
++
++@pytest.mark.parametrize("changes, word", [
++    ({"bbox": ""}, "four numbers"),
++    ({"bbox": "1,2,3"}, "four numbers"),
++    ({"bbox": "a,b,c,d"}, "four numbers"),
++    ({"bbox": "91,23,90,24"}, "west must be less"),
++    ({"bbox": "90,24,91,23"}, "south less"),
++    ({"bbox": "-181,0,0,1"}, "not valid"),
++    ({"bbox": "0,0,10,1"}, "too large"),
++    ({"start_date": "tomorrow"}, "start date as YYYY-MM-DD"),
++    ({"end_date": ""}, "end date as YYYY-MM-DD"),
++    ({"start_date": "2024-02-01", "end_date": "2024-01-01"}, "on or before"),
++    ({"start_date": "2010-01-01", "end_date": "2012-01-01"}, "June 2015"),
++    ({"start_date": (date.today() + timedelta(days=5)).isoformat(), "end_date": (date.today() + timedelta(days=9)).isoformat()}, "future"),
++    ({"max_cloud_cover": "150"}, "between 0 and 100"),
++    ({"max_cloud_cover": "lots"}, "numbers"),
++    ({"limit": "0"}, "between 1 and 50"),
++    ({"limit": "51"}, "between 1 and 50"),
++])
++def test_satellite_search_validation(client, changes, word):
++    state = fake_satellite()
++    response = client.post(URL, data={**SEARCH, **changes})
++    assert response.status_code == 422
++    assert word in response.json()["error"]
++    assert state["requests"] == []  # never reached Copernicus
++
++
++@pytest.mark.parametrize("code, status, word", [
++    (504, 504, "too long"),
++    (503, 503, "Could not connect"),
++    (502, 502, "returned an error"),
++])
++def test_satellite_search_upstream_problems(client, code, status, word):
++    fake_satellite(error=HTTPException(status_code=code, detail="internal detail secret"))
++    response = client.post(URL, data=SEARCH)
++    assert response.status_code == status
++    assert word in response.json()["error"]
++    assert "secret" not in response.text
++
++
++def test_satellite_search_unexpected_answer(client):
++    fake_satellite(answer={"nothing": True})
++    assert client.post(URL, data=SEARCH).status_code == 502
++
++
++def test_satellite_search_unexpected_crash(client):
++    fake_satellite(error=RuntimeError("secret"))
++    response = client.post(URL, data=SEARCH)
++    assert response.status_code == 502 and "secret" not in response.text
+diff --git a/backend/tests/test_analysis.py b/backend/tests/test_analysis.py
+index 75f22dc..70f5d16 100644
+--- a/backend/tests/test_analysis.py
++++ b/backend/tests/test_analysis.py
+@@ -7,7 +7,7 @@ from PIL import Image
+ from app import config
+ from app.services import land_use_agent
+ 
+-URL = "/api/analysis/land-use"
++URL = "/api/ai/analyze"
+ 
+ 
+ def picture(fmt="PNG", size=(120, 90)):
+@@ -34,9 +34,32 @@ def agent_answer(prediction="Forest", confidence=91.234, top=None):
+     }
+ 
+ 
++class Answer:
++    """The coordinator wraps the agent's result; these tests look at the result itself."""
++
++    def __init__(self, response):
++        self.response = response
++        self.status_code = response.status_code
++        self.text = response.text
++
++    def json(self):
++        body = self.response.json()
++        if self.status_code == 200:
++            assert body["task"] == "land_use"
++            assert body["agent"] == "Land-use Classification Agent"
++            return body["result"]
++        return body
++
++
+ def post(client, data=None, name="tile.png", kind="image/png", **form):
+     data = picture() if data is None else data
+-    return client.post(URL, files={"image": (name, data, kind)}, data=form)
++    form.setdefault("task", "land_use")
++    return Answer(client.post(URL, files={"image": (name, data, kind)}, data=form))
++
++
++def status_of(client, task="land_use"):
++    body = client.get("/api/ai/status").json()
++    return next(item for item in body["agents"] if item["task"] == task)
+ 
+ 
+ # -------------------------------------------------------------- happy path
+@@ -117,7 +140,7 @@ def test_filename_path_is_removed(client, fake_land_use):
+ 
+ # ---------------------------------------------------------------- bad input
+ def test_missing_image(client):
+-    response = client.post(URL, data={})
++    response = client.post(URL, data={"task": "land_use"})
+     assert response.status_code == 422
+     assert response.json() == {"error": "Upload a satellite image first."}
+ 
+@@ -206,16 +229,16 @@ def test_unexpected_agent_answer(client, fake_land_use, answer):
+ 
+ # ------------------------------------------------- loading the agent / model
+ def test_torch_missing_gives_a_clear_message(client, monkeypatch):
+-    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: False)
++    monkeypatch.setattr(land_use_agent.handle, "missing_package", lambda: "torch")
+ 
+     response = post(client)
+ 
+     assert response.status_code == 503
+-    assert "PyTorch" in response.json()["error"]
++    assert "torch" in response.json()["error"]
+ 
+ 
+ def test_model_file_missing_gives_a_clear_message(client, monkeypatch, tmp_path):
+-    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: True)
++    monkeypatch.setattr(land_use_agent.handle, "missing_package", lambda: None)
+     monkeypatch.setattr(config, "AGENTS_DIR", str(tmp_path))
+ 
+     response = post(client)
+@@ -228,33 +251,33 @@ def test_model_file_missing_gives_a_clear_message(client, monkeypatch, tmp_path)
+ def test_status_before_first_use(client, monkeypatch, tmp_path):
+     (tmp_path / "models").mkdir()
+     (tmp_path / "models" / "geoguard_eurosat_resnet18_best.pth").write_bytes(b"x")
+-    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: True)
++    monkeypatch.setattr(land_use_agent.handle, "missing_package", lambda: None)
+     monkeypatch.setattr(config, "AGENTS_DIR", str(tmp_path))
+ 
+-    body = client.get("/api/analysis/status").json()["land_use"]
++    body = status_of(client)
+ 
+-    assert body["connected"] is True and body["model_loaded"] is False
++    assert body["ready"] is True and body["model_loaded"] is False
+     assert "first use" in body["message"]
+ 
+ 
+ def test_status_after_loading(client, fake_land_use):
+     fake_land_use(lambda data: agent_answer())
+ 
+-    body = client.get("/api/analysis/status").json()["land_use"]
++    body = status_of(client)
+ 
+-    assert body["connected"] is True and body["model_loaded"] is True and body["device"] == "cpu"
++    assert body["ready"] is True and body["model_loaded"] is True and body["device"] == "cpu"
+ 
+ 
+ def test_status_without_torch(client, monkeypatch):
+-    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: False)
++    monkeypatch.setattr(land_use_agent.handle, "missing_package", lambda: "torch")
+ 
+-    body = client.get("/api/analysis/status").json()["land_use"]
++    body = status_of(client)
+ 
+-    assert body["connected"] is False
+-    assert "PyTorch" in body["message"]
++    assert body["ready"] is False
++    assert "torch" in body["message"]
+ 
+ 
+ # -------------------------------------------------------------- sign-in
+ def test_needs_sign_in(anon_client):
+-    assert anon_client.post(URL, files={"image": ("a.png", picture(), "image/png")}).status_code == 401
+-    assert anon_client.get("/api/analysis/status").status_code == 401
++    assert anon_client.post(URL, files={"image": ("a.png", picture(), "image/png")}, data={"task": "land_use"}).status_code == 401
++    assert anon_client.get("/api/ai/status").status_code == 401
+diff --git a/backend/tests/test_land_use_real.py b/backend/tests/test_land_use_real.py
+index 20eda43..c77d896 100644
+--- a/backend/tests/test_land_use_real.py
++++ b/backend/tests/test_land_use_real.py
+@@ -20,14 +20,14 @@ def picture():
+ 
+ 
+ def test_real_model_end_to_end(client):
+-    response = client.post("/api/analysis/land-use", files={"image": ("t.png", picture(), "image/png")})
++    response = client.post("/api/ai/analyze", files={"image": ("t.png", picture(), "image/png")}, data={"task": "land_use"})
+ 
+     assert response.status_code == 200
+-    body = response.json()
++    body = response.json()["result"]
+     assert body["prediction"]["code"] in {
+         "AnnualCrop", "Forest", "HerbaceousVegetation", "Highway", "Industrial",
+         "Pasture", "PermanentCrop", "Residential", "River", "SeaLake",
+     }
+     assert 0 <= body["prediction"]["confidence"] <= 100
+     assert len(body["top_predictions"]) == 3
+-    assert client.get("/api/analysis/status").json()["land_use"]["model_loaded"] is True
++    assert [a for a in client.get("/api/ai/status").json()["agents"] if a["task"] == "land_use"][0]["model_loaded"] is True
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 783a345..b075847 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -2708,3 +2708,18 @@ textarea:focus-visible {
+ .analysis-warnings { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+ .analysis-disclaimer { color: var(--muted); font-size: 11px; }
+ @media (max-width: 650px) { .prediction-row { grid-template-columns: 110px 1fr 48px; } }
++
++/* CHANGE DETECTION MODE TABS + SATELLITE SEARCH */
++.mode-tabs { display: flex; gap: 8px; margin: 0 0 16px; flex-wrap: wrap; }
++.mode-tabs button { border: 1px solid #D8E0D8; background: #fff; color: var(--navy); padding: 9px 16px; border-radius: 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
++.mode-tabs button.active { background: var(--teal); border-color: var(--teal); color: #fff; }
++.satellite-search-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 12px; align-items: end; }
++.muted-note { display: block; margin-top: 8px; color: var(--muted); font-size: 11px; }
++.scene-results { margin-top: 14px; display: grid; gap: 8px; }
++.scene-summary { margin: 0; font-size: 12px; font-weight: 600; }
++.scene-row { display: flex; gap: 12px; align-items: center; padding: 8px; border: 1px solid #E3E9E3; border-radius: 10px; background: #FAFBF8; }
++.scene-row img, .scene-thumb-empty { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; background: #E8EEE8; flex: 0 0 64px; display: grid; place-items: center; color: var(--muted); }
++.scene-row > div:last-child, .scene-row > div:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
++.scene-row small { color: var(--muted); font-size: 11px; }
++.scene-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++@media (max-width: 760px) { .satellite-search-form { grid-template-columns: 1fr; } }
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index f1609c1..7aac178 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -641,6 +641,108 @@ function Dashboard({
+ // SATELLITE ANALYSIS PAGE
+ // ==========================================
+ 
++// Find Sentinel-2 scenes (Copernicus catalogue) around the map marker.
++function isoDay(daysAgo) {
++  const day = new Date(Date.now() - daysAgo * 86400000);
++  return day.toISOString().slice(0, 10);
++}
++
++function SatelliteSearch({ position }) {
++  const [startDate, setStartDate] = useState(isoDay(30));
++  const [endDate, setEndDate] = useState(isoDay(0));
++  const [cloud, setCloud] = useState("20");
++  const [loading, setLoading] = useState(false);
++  const [message, setMessage] = useState("");
++  const [result, setResult] = useState(null);
++
++  async function search() {
++    if (loading) return;
++    const lat = position[0];
++    const lon = ((((position[1] + 180) % 360) + 360) % 360) - 180;
++    const half = 0.1; // about 11 km each way around the marker
++    const bbox = [
++      Math.max(-180, lon - half),
++      Math.max(-90, lat - half),
++      Math.min(180, lon + half),
++      Math.min(90, lat + half),
++    ].map((v) => v.toFixed(5)).join(",");
++    const form = new FormData();
++    form.append("task", "satellite_search");
++    form.append("bbox", bbox);
++    form.append("start_date", startDate);
++    form.append("end_date", endDate);
++    form.append("max_cloud_cover", cloud);
++    form.append("limit", "10");
++    setLoading(true);
++    setMessage("");
++    setResult(null);
++    try {
++      const response = await fetch(`${API_URL}/api/ai/analyze`, {
++        credentials: "include",
++        method: "POST",
++        body: form,
++      });
++      const data = await response.json().catch(() => ({}));
++      if (!response.ok) {
++        notifySignedOut(response);
++        setMessage(data.error || "Unable to search the satellite catalogue.");
++        return;
++      }
++      setResult(data.result);
++    } catch {
++      setMessage("Unable to reach the GeoGuard server. Make sure the backend is running and try again.");
++    } finally {
++      setLoading(false);
++    }
++  }
++
++  return (
++    <Panel
++      title="Find Sentinel-2 scenes"
++      subtitle="Search the Copernicus catalogue around the map marker (about 20 km square)"
++    >
++      <div className="satellite-search-form">
++        <label className="form-field"><span>From</span>
++          <input className="form-control" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
++        </label>
++        <label className="form-field"><span>To</span>
++          <input className="form-control" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
++        </label>
++        <label className="form-field"><span>Max cloud cover</span>
++          <select className="form-control" value={cloud} onChange={(e) => setCloud(e.target.value)}>
++            {["5", "10", "20", "40", "60", "100"].map((v) => (<option key={v} value={v}>{v}%</option>))}
++          </select>
++        </label>
++        <button className="primary-button" onClick={search} disabled={loading}>
++          {loading ? "Searching…" : "Search scenes"}
++        </button>
++      </div>
++      <small className="muted-note">Marker: {position[0].toFixed(4)}, {position[1].toFixed(4)}</small>
++      {message && <p className="notice-message">{message}</p>}
++      {result && (
++        <div className="scene-results">
++          <p className="scene-summary">{result.message} {result.total_results > 0 && `(${result.total_results} shown, newest first)`}</p>
++          {result.products.map((product) => (
++            <div className="scene-row" key={product.product_id || product.acquisition_date}>
++              {product.thumbnail ? (
++                <img src={product.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = "none"; }} />
++              ) : (
++                <div className="scene-thumb-empty">▧</div>
++              )}
++              <div>
++                <strong>{product.acquisition_date ? product.acquisition_date.slice(0, 10) : "Unknown date"}</strong>
++                <small>{product.satellite || "Sentinel-2"} · cloud {product.cloud_cover_percent == null ? "n/a" : `${product.cloud_cover_percent.toFixed(1)}%`}</small>
++                <small className="scene-id">{product.product_id}</small>
++              </div>
++            </div>
++          ))}
++          <small className="muted-note">{result.disclaimer}</small>
++        </div>
++      )}
++    </Panel>
++  );
++}
++
+ function SatelliteAnalysis({ navigate }) {
+   const [image, setImage] = useState(null);
+   const [analysisType, setAnalysisType] = useState("land-cover");
+@@ -654,12 +756,13 @@ function SatelliteAnalysis({ navigate }) {
+     let cancelled = false;
+     async function check() {
+       try {
+-        const response = await fetch(`${API_URL}/api/analysis/status`, {
++        const response = await fetch(`${API_URL}/api/ai/status`, {
+           credentials: "include",
+         });
+         if (!response.ok) notifySignedOut(response);
+         const data = await response.json().catch(() => ({}));
+-        if (!cancelled) setService(response.ok ? data.land_use : { connected: false, message: "Unable to check the model service." });
++        const agent = (data.agents || []).find((item) => item.task === "land_use");
++        if (!cancelled) setService(response.ok && agent ? { connected: agent.ready, message: agent.message } : { connected: false, message: "Unable to check the model." });
+       } catch {
+         if (!cancelled) setService({ connected: false, message: "Unable to reach the GeoGuard server." });
+       }
+@@ -679,6 +782,7 @@ function SatelliteAnalysis({ navigate }) {
+     }
+ 
+     const form = new FormData();
++    form.append("task", "land_use");
+     form.append("image", image);
+     form.append("analysis_type", analysisType);
+ 
+@@ -687,7 +791,7 @@ function SatelliteAnalysis({ navigate }) {
+     setResult(null);
+ 
+     try {
+-      const response = await fetch(`${API_URL}/api/analysis/land-use`, {
++      const response = await fetch(`${API_URL}/api/ai/analyze`, {
+         credentials: "include",
+         method: "POST",
+         body: form,
+@@ -698,8 +802,8 @@ function SatelliteAnalysis({ navigate }) {
+         setMessage(data.error || "Unable to analyse the image. Please try again.");
+         return;
+       }
+-      setResult(data);
+-      setService((current) => ({ ...(current || {}), connected: true, model_loaded: true }));
++      setResult(data.result);
++      setService((current) => ({ ...(current || {}), connected: true }));
+     } catch {
+       setMessage(
+         "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
+@@ -1121,7 +1225,7 @@ function summariseChange(result) {
+   };
+ }
+ 
+-function ChangeDetection({ onSummary }) {
++function ChangeDetectionPixel({ onSummary }) {
+   const [before, setBefore] = useState(null);
+   const [after, setAfter] = useState(null);
+   const [afterUrl, setAfterUrl] = useState("");
+@@ -1478,6 +1582,176 @@ function ChangeDetection({ onSummary }) {
+   );
+ }
+ 
++// The AI model (Siamese U-Net): needs two aligned 13-band Sentinel-2 GeoTIFFs.
++function ChangeDetectionAI() {
++  const [before, setBefore] = useState(null);
++  const [after, setAfter] = useState(null);
++  const [threshold, setThreshold] = useState(0.5);
++  const [message, setMessage] = useState("");
++  const [loading, setLoading] = useState(false);
++  const [result, setResult] = useState(null);
++  const [showChanges, setShowChanges] = useState(true);
++
++  async function runModel() {
++    if (loading) return;
++    if (!before || !after) {
++      setMessage("Upload both the earlier and later GeoTIFF images first.");
++      setResult(null);
++      return;
++    }
++    const form = new FormData();
++    form.append("task", "change_detection");
++    form.append("date1", before);
++    form.append("date2", after);
++    form.append("threshold", String(threshold));
++    setLoading(true);
++    setMessage("");
++    setResult(null);
++    try {
++      const response = await fetch(`${API_URL}/api/ai/analyze`, {
++        credentials: "include",
++        method: "POST",
++        body: form,
++      });
++      const data = await response.json().catch(() => ({}));
++      if (!response.ok) {
++        notifySignedOut(response);
++        setMessage(data.error || "Unable to analyse the images. Please try again.");
++        return;
++      }
++      setResult(data.result);
++    } catch {
++      setMessage(
++        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++      );
++    } finally {
++      setLoading(false);
++    }
++  }
++
++  return (
++    <>
++      <div className="change-upload-grid">
++        <Panel title="01 · Earlier image" subtitle="13-band Sentinel-2 GeoTIFF (.tif)">
++          <FileUpload
++            title="Upload earlier GeoTIFF"
++            description="Bands B01–B12 in order, up to 150 MB."
++            accept=".tif,.tiff"
++            onFile={(file) => { setBefore(file); setResult(null); setMessage(""); }}
++          />
++        </Panel>
++        <Panel title="02 · Later image" subtitle="Same area, same pixel grid">
++          <FileUpload
++            title="Upload later GeoTIFF"
++            description="Must match the earlier image's size and location."
++            accept=".tif,.tiff"
++            onFile={(file) => { setAfter(file); setResult(null); setMessage(""); }}
++          />
++        </Panel>
++      </div>
++
++      <Panel title="03 · Run the model" subtitle="The Siamese U-Net marks pixels that changed between the dates">
++        <div className="comparison-summary-row">
++          <div><small>BEFORE</small><strong>{before ? before.name : "No file selected"}</strong></div>
++          <div className="comparison-arrow">→</div>
++          <div><small>AFTER</small><strong>{after ? after.name : "No file selected"}</strong></div>
++        </div>
++        <label className="form-field date-field">
++          <span>Decision threshold: {threshold.toFixed(2)}</span>
++          <input
++            type="range" min="0.1" max="0.9" step="0.05" value={threshold}
++            onChange={(e) => { setThreshold(Number(e.target.value)); setResult(null); }}
++          />
++          <small>Lower finds more (and more false) changes; higher keeps only confident ones.</small>
++        </label>
++        <button className="primary-button" onClick={runModel} disabled={loading}>
++          {loading ? "Running the model…" : "Run AI change detection"} {!loading && <span>→</span>}
++        </button>
++        {message && <p className="notice-message">{message}</p>}
++      </Panel>
++
++      <Panel
++        title="04 · Model results"
++        subtitle={result ? result.method : "Run the model to see where the scenes changed"}
++      >
++        {result ? (
++          <>
++            <div className="info-tile-grid three">
++              <InfoTile
++                label="Changed area"
++                value={`${result.changed_percent.toFixed(1)}%`}
++                detail={`${result.change_level_label} · share of the scene`}
++              />
++              <InfoTile
++                label="Changed pixels"
++                value={result.changed_pixels.toLocaleString()}
++                detail={`of ${result.total_pixels.toLocaleString()} pixels`}
++              />
++              <InfoTile
++                label="Model accuracy (test cities)"
++                value={result.accuracy.f1 == null ? "—" : `F1 ${result.accuracy.f1}`}
++                detail={result.accuracy.iou == null ? "" : `IoU ${result.accuracy.iou}`}
++                tone="warning"
++              />
++            </div>
++            <div className="change-result-toolbar">
++              <label className="change-toggle">
++                <input type="checkbox" checked={showChanges} onChange={(e) => setShowChanges(e.target.checked)} />
++                Highlight changes in red
++              </label>
++              <small>
++                Threshold {result.threshold} · image {result.image_size.width} × {result.image_size.height} px
++                (shown at {result.preview_size.width} × {result.preview_size.height})
++              </small>
++            </div>
++            <ChangeOverlayView afterUrl={result.preview} overlay={result.overlay} showChanges={showChanges} />
++            {result.warnings.map((warning) => (
++              <p className="notice-message" key={warning}>{warning}</p>
++            ))}
++            <p className="change-disclaimer">{result.disclaimer}</p>
++          </>
++        ) : (
++          <div className="results-placeholder compact">
++            <div className="results-placeholder-icon">▣</div>
++            <div>
++              <strong>{loading ? "Running the model…" : "No model result yet"}</strong>
++              <p>
++                {loading
++                  ? "The model is comparing the two scenes tile by tile."
++                  : "Upload two aligned 13-band GeoTIFFs (for example, Sentinel-2 images of the same area on two dates)."}
++              </p>
++            </div>
++          </div>
++        )}
++      </Panel>
++    </>
++  );
++}
++
++function ChangeDetection({ onSummary }) {
++  const [mode, setMode] = useState("pixel");
++
++  // The AI result is not part of the report summary, so clear it when switching.
++  function choose(next) {
++    if (next !== "pixel") onSummary?.(null);
++    setMode(next);
++  }
++
++  return (
++    <>
++      <div className="mode-tabs" role="tablist" aria-label="Change detection method">
++        <button type="button" role="tab" aria-selected={mode === "pixel"} className={mode === "pixel" ? "active" : ""} onClick={() => choose("pixel")}>
++          Pixel comparison · JPG / PNG
++        </button>
++        <button type="button" role="tab" aria-selected={mode === "ai"} className={mode === "ai" ? "active" : ""} onClick={() => choose("ai")}>
++          AI model · Sentinel-2 GeoTIFF
++        </button>
++      </div>
++      {mode === "pixel" ? <ChangeDetectionPixel onSummary={onSummary} /> : <ChangeDetectionAI />}
++    </>
++  );
++}
++
+ // ==========================================
+ // REPORTS PAGE
+ // ==========================================
+@@ -1972,6 +2246,8 @@ export default function App() {
+               setLayer={setLayer}
+               fullHeight
+             />
++
++            <SatelliteSearch position={position} />
+           </>
+         );
+ 
+-- 
+2.43.0
+
