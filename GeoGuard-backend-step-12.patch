@@ -1,0 +1,1179 @@
+From a36fc270321b52851ee756404d006fc8e8e3baea Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 07:54:37 +0600
+Subject: [PATCH] Satellite analysis: run the land-use model inside the
+ backend; React page; sign-in on analysis and flood
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ backend/.env.example                   |   7 +-
+ backend/AGENTS.md                      |  51 +++++
+ backend/app/config.py                  |   8 +
+ backend/app/main.py                    |   3 +-
+ backend/app/models/analysis.py         |  47 +++++
+ backend/app/routes/analysis.py         |  29 +++
+ backend/app/services/analysis.py       | 204 +++++++++++++++++++
+ backend/app/services/land_use_agent.py | 100 ++++++++++
+ backend/requirements.txt               |   3 +
+ backend/tests/conftest.py              |  31 ++-
+ backend/tests/test_analysis.py         | 260 +++++++++++++++++++++++++
+ backend/tests/test_land_use_real.py    |  33 ++++
+ frontend/src/App.css                   |  15 ++
+ frontend/src/App.jsx                   | 160 +++++++++++----
+ 14 files changed, 913 insertions(+), 38 deletions(-)
+ create mode 100644 backend/AGENTS.md
+ create mode 100644 backend/app/models/analysis.py
+ create mode 100644 backend/app/routes/analysis.py
+ create mode 100644 backend/app/services/analysis.py
+ create mode 100644 backend/app/services/land_use_agent.py
+ create mode 100644 backend/tests/test_analysis.py
+ create mode 100644 backend/tests/test_land_use_real.py
+
+diff --git a/backend/.env.example b/backend/.env.example
+index 4e1a9d2..3ca2cd4 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -27,8 +27,13 @@ GOOGLE_REDIRECT_URI=http://localhost:8000/api/auth/google/callback
+ SESSION_SECRET=
+ # Hours a sign-in lasts.
+ SESSION_TTL_HOURS=8
+-# true (default): change detection, reports and map image download need a signed-in user.
++# true (default): every feature page (dashboard, map, satellite analysis, flood, change detection, reports) needs a signed-in user.
+ AUTH_REQUIRED=true
+ # Optional guest list (comma-separated). Leave empty to allow any Google account.
+ ALLOWED_EMAILS=
+ ALLOWED_EMAIL_DOMAINS=
++
++# --- Model agents ---------------------------------------------------------
++# The backend runs the agents from multi-agent-backend/ itself (needs torch, see
++# requirements.txt). Only change this if you moved that folder.
++# AGENTS_DIR=../multi-agent-backend
+diff --git a/backend/AGENTS.md b/backend/AGENTS.md
+new file mode 100644
+index 0000000..2344adc
+--- /dev/null
++++ b/backend/AGENTS.md
+@@ -0,0 +1,51 @@
++# Model agents inside the GeoGuard backend
++
++The agents and model files live in `multi-agent-backend/`. The GeoGuard backend
++(`backend/`, port 8000) loads them itself and runs them inside the same process,
++so there is **no second service to start** - one terminal is enough.
++
++| Feature | Agent used | Model file |
++|---|---|---|
++| Satellite Analysis | `multi-agent-backend/agents/land_use_agent` (EuroSAT ResNet18) | `multi-agent-backend/models/geoguard_eurosat_resnet18_best.pth` |
++
++Every model request first goes through Google sign-in (`require_user`), so the
++models are never reachable without logging in.
++
++## One-time setup (VS Code terminal, Windows)
++
++The model needs PyTorch, which is now in `backend/requirements.txt`:
++
++```powershell
++cd backend
++.venv\Scripts\Activate.ps1
++pip install -r requirements.txt
++```
++
++(PyTorch is a large download, a few hundred MB. It is only imported when the first
++analysis runs, so the rest of the backend still starts quickly.)
++
++## Every time
++
++```powershell
++cd backend
++.venv\Scripts\Activate.ps1
++python -m uvicorn app.main:app --reload --port 8000
++```
++
++The first analysis after the backend starts takes a few extra seconds while the
++model loads; later ones are fast. The Satellite Analysis page shows "Model ready"
++when PyTorch and the model file are found.
++
++## Settings (`backend/.env`, all optional)
++
++- `AGENTS_DIR` - folder that holds `agents/` and `models/`. Default:
++  `multi-agent-backend` at the repository root.
++- `ANALYSIS_MAX_UPLOAD_MB` - largest accepted image (default 10).
++
++## If something goes wrong
++
++- "needs PyTorch" - run `pip install -r requirements.txt` in the active venv, restart.
++- "model file was not found" - check that `multi-agent-backend/models/` is in your
++  checkout (it is stored with Git, 45 MB) or set `AGENTS_DIR`.
++- `--reload` restarts the backend on every code change and will reload the model;
++  drop `--reload` if that is annoying while testing the model.
+diff --git a/backend/app/config.py b/backend/app/config.py
+index d6f65b7..77b7516 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -67,6 +67,14 @@ CHANGE_MAX_PIXELS = int(os.getenv("CHANGE_MAX_PIXELS", "40000000"))
+ # Both images are shrunk so their longest side is at most this many pixels.
+ CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))
+ 
++# Model agents. The backend loads the agents from multi-agent-backend/ and runs
++# them inside this process (no separate service). Override the folder with
++# AGENTS_DIR if you moved it. The first analysis loads the model (a few seconds).
++AGENTS_DIR = os.getenv(
++    "AGENTS_DIR", str(Path(__file__).resolve().parents[2] / "multi-agent-backend")
++)
++ANALYSIS_MAX_UPLOAD_MB = float(os.getenv("ANALYSIS_MAX_UPLOAD_MB", "10"))
++
+ # Reverse geocoding (coordinates -> nearest place name) for reports.
+ NOMINATIM_REVERSE_URL = os.getenv(
+     "NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse"
+diff --git a/backend/app/main.py b/backend/app/main.py
+index cc6eab0..4cdd08f 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -12,7 +12,7 @@ from app.errors import (
+ )
+ from app import db
+ from app.dependencies import require_user
+-from app.routes import auth, change_detection, health, imagery, reports, search
++from app.routes import analysis, auth, change_detection, health, imagery, reports, search
+ 
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+@@ -40,5 +40,6 @@ app.include_router(auth.router)
+ login_required = [Depends(require_user)]
+ app.include_router(search.router, dependencies=login_required)
+ app.include_router(imagery.router, dependencies=login_required)
++app.include_router(analysis.router, dependencies=login_required)
+ app.include_router(change_detection.router, dependencies=login_required)
+ app.include_router(reports.router, dependencies=login_required)
+diff --git a/backend/app/models/analysis.py b/backend/app/models/analysis.py
+new file mode 100644
+index 0000000..f02c3c7
+--- /dev/null
++++ b/backend/app/models/analysis.py
+@@ -0,0 +1,47 @@
++from pydantic import BaseModel
++
++
++class Prediction(BaseModel):
++    code: str  # the model's class name, e.g. "HerbaceousVegetation"
++    label: str  # readable name, e.g. "Herbaceous vegetation"
++    group: str  # water, vegetation, built_up or other
++    confidence: float  # percent, 0-100
++
++
++class Focus(BaseModel):
++    # The analysis objective the user picked (land cover, water or vegetation).
++    type: str
++    label: str
++    matched: bool  # the best match belongs to this objective
++    supporting_confidence: float  # percent, summed over the top matches in the group
++    message: str
++
++
++class ImageSize(BaseModel):
++    width: int
++    height: int
++
++
++class LandUseResponse(BaseModel):
++    filename: str
++    model: str
++    prediction: Prediction
++    top_predictions: list[Prediction]
++    focus: Focus
++    image_size: ImageSize
++    confidence_level: str  # low, moderate or high
++    summary: str
++    warnings: list[str]
++    disclaimer: str
++
++
++class AgentStatus(BaseModel):
++    name: str
++    connected: bool
++    model_loaded: bool
++    device: str | None = None
++    message: str
++
++
++class AnalysisStatus(BaseModel):
++    land_use: AgentStatus
+diff --git a/backend/app/routes/analysis.py b/backend/app/routes/analysis.py
+new file mode 100644
+index 0000000..02d9871
+--- /dev/null
++++ b/backend/app/routes/analysis.py
+@@ -0,0 +1,29 @@
++import os
++
++from fastapi import APIRouter, File, Form, UploadFile
++
++from app.errors import ApiError
++from app.models.analysis import AnalysisStatus, LandUseResponse
++from app.services import analysis as service
++
++router = APIRouter(prefix="/api/analysis", tags=["satellite-analysis"])
++
++
++@router.post("/land-use", response_model=LandUseResponse)
++async def land_use(
++    image: UploadFile | None = File(None, description="Satellite image (JPG, PNG, WEBP or TIFF)"),
++    analysis_type: str = Form("land-cover", description="land-cover, water or vegetation"),
++):
++    """Classify one satellite image with the land-use model."""
++    kind = service.validate_analysis_type(analysis_type)
++    if image is None or not image.filename:
++        raise ApiError("Upload a satellite image first.", 422)
++    data = await service.read_upload(image)
++    filename = os.path.basename(image.filename.replace("\\", "/"))[:120] or "satellite_image"
++    return await service.classify(data, filename, kind)
++
++
++@router.get("/status", response_model=AnalysisStatus)
++async def status():
++    """Is the model service running? Used by the page to show 'Connected'."""
++    return await service.status()
+diff --git a/backend/app/services/analysis.py b/backend/app/services/analysis.py
+new file mode 100644
+index 0000000..7774480
+--- /dev/null
++++ b/backend/app/services/analysis.py
+@@ -0,0 +1,204 @@
++"""Satellite analysis: land-use classification by the EuroSAT ResNet18 agent.
++
++The agent returns the model's top matches for the WHOLE image. This module
++checks the upload, forwards it, validates the answer and adds the readable
++summary by fixed rules (no language model).
++"""
++
++import io
++import re
++
++from PIL import Image, UnidentifiedImageError
++
++from starlette.concurrency import run_in_threadpool
++
++from app.config import ANALYSIS_MAX_UPLOAD_MB
++from app.errors import ApiError
++from app.models.analysis import (
++    AgentStatus,
++    AnalysisStatus,
++    Focus,
++    ImageSize,
++    LandUseResponse,
++    Prediction,
++)
++from app.services import land_use_agent
++
++MAX_UPLOAD_BYTES = int(ANALYSIS_MAX_UPLOAD_MB * 1024 * 1024)
++MAX_PIXELS = 40_000_000
++ALLOWED_FORMATS = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "TIFF": "image/tiff"}
++
++MODEL_NAME = "EuroSAT ResNet18"
++
++GROUPS = {
++    "water": {"River", "SeaLake"},
++    "vegetation": {"AnnualCrop", "Forest", "HerbaceousVegetation", "Pasture", "PermanentCrop"},
++    "built_up": {"Highway", "Industrial", "Residential"},
++}
++CLASSES = set().union(*GROUPS.values())  # the ten classes the model knows
++FOCUS_LABELS = {"land-cover": "Land cover", "water": "Water bodies", "vegetation": "Vegetation"}
++
++DISCLAIMER = (
++    "This is an image-level classification of the whole picture. It does not map "
++    "where each land-use type occurs and it must be checked before any real decision."
++)
++
++
++def validate_analysis_type(value: str | None) -> str:
++    value = (value or "land-cover").strip().lower()
++    if value == "flood":
++        raise ApiError("Flood extent has its own page. Use Flood Assessment.", 422)
++    if value not in FOCUS_LABELS:
++        raise ApiError("Choose land-cover, water or vegetation as the analysis type.", 422)
++    return value
++
++
++def readable(code: str) -> str:
++    words = re.sub(r"(?<!^)(?=[A-Z])", " ", code).lower()
++    return words[:1].upper() + words[1:]
++
++
++def group_of(code: str) -> str:
++    for name, members in GROUPS.items():
++        if code in members:
++            return name
++    return "other"
++
++
++async def read_upload(upload) -> bytes:
++    if upload is None or not getattr(upload, "filename", ""):
++        raise ApiError("Upload a satellite image first.", 422)
++    data = await upload.read(MAX_UPLOAD_BYTES + 1)
++    if len(data) > MAX_UPLOAD_BYTES:
++        raise ApiError(
++            f"The image is too large. The limit is {MAX_UPLOAD_BYTES / (1024 * 1024):g} MB.", 413
++        )
++    if not data:
++        raise ApiError("The image file is empty.", 422)
++    return data
++
++
++def check_image(data: bytes) -> tuple[str, int, int]:
++    """Make sure the bytes are a real picture; return (content type, width, height)."""
++    try:
++        with Image.open(io.BytesIO(data)) as image:
++            fmt = image.format
++            width, height = image.size
++            image.verify()
++    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
++        raise ApiError("The image could not be read. Use a JPG, PNG, WEBP or TIFF picture.", 422)
++    if fmt not in ALLOWED_FORMATS:
++        raise ApiError(f"The image is a {fmt} file. Use a JPG, PNG, WEBP or TIFF picture.", 422)
++    if width * height > MAX_PIXELS:
++        raise ApiError(f"The image is too large ({width} x {height} pixels).", 413)
++    return ALLOWED_FORMATS[fmt], width, height
++
++
++def _percent(value) -> float:
++    try:
++        number = float(value)
++    except (TypeError, ValueError):
++        raise ValueError("bad number")
++    if not 0 <= number <= 100:
++        raise ValueError("out of range")
++    return round(number, 1)
++
++
++def _prediction(code: str, confidence) -> Prediction:
++    if code not in CLASSES:
++        raise ValueError("unknown class")
++    return Prediction(code=code, label=readable(code), group=group_of(code), confidence=_percent(confidence))
++
++
++def confidence_level(percent: float) -> str:
++    if percent >= 80:
++        return "high"
++    if percent >= 50:
++        return "moderate"
++    return "low"
++
++
++def build_focus(kind: str, best: Prediction, top: list[Prediction]) -> Focus:
++    label = FOCUS_LABELS[kind]
++    if kind == "land-cover":
++        return Focus(
++            type=kind,
++            label=label,
++            matched=True,
++            supporting_confidence=best.confidence,
++            message=f"Best match for the land cover: {best.label} ({best.confidence:g}%).",
++        )
++    members = GROUPS[kind]
++    in_group = [item for item in top if item.code in members]
++    support = round(sum(item.confidence for item in in_group), 1)
++    matched = best.code in members
++    if matched:
++        message = f"The image most likely shows {best.label.lower()}, which counts as {label.lower()}."
++    elif in_group:
++        names = ", ".join(item.label.lower() for item in in_group)
++        message = (
++            f"The best match ({best.label.lower()}) is not {label.lower()}, but {names} "
++            f"also appears among the top matches ({support:g}% together)."
++        )
++    else:
++        message = f"None of the top matches is {label.lower()}."
++    return Focus(type=kind, label=label, matched=matched, supporting_confidence=support, message=message)
++
++
++def build_response(raw: dict, kind: str, filename: str, width: int, height: int) -> LandUseResponse:
++    try:
++        best = _prediction(raw["prediction"], raw["confidence"])
++        top = [_prediction(item["class"], item["confidence"]) for item in raw["top_3_predictions"]]
++        if not top:
++            raise ValueError("no predictions")
++    except (KeyError, TypeError, ValueError):
++        raise ApiError("The land-use service sent an unexpected answer.", 502)
++
++    level = confidence_level(best.confidence)
++    warnings = []
++    if level == "low":
++        warnings.append(
++            "The model is not confident about this image. Try a clearer, closer satellite view."
++        )
++    if min(width, height) < 64:
++        warnings.append("The image is very small, so the result may be unreliable.")
++    warnings.append(
++        "The model was trained on small Sentinel-2 satellite tiles (EuroSAT, Europe). "
++        "Images from other sensors, scales or regions can be classified less reliably."
++    )
++    focus = build_focus(kind, best, top)
++    summary = (
++        f"The model's best match is {best.label.lower()} with {best.confidence:g}% confidence "
++        f"({level} confidence)."
++    )
++    return LandUseResponse(
++        filename=filename,
++        model=MODEL_NAME,
++        prediction=best,
++        top_predictions=top,
++        focus=focus,
++        image_size=ImageSize(width=width, height=height),
++        confidence_level=level,
++        summary=summary,
++        warnings=warnings,
++        disclaimer=DISCLAIMER,
++    )
++
++
++async def classify(data: bytes, filename: str, kind: str) -> LandUseResponse:
++    _, width, height = check_image(data)
++    raw = await run_in_threadpool(land_use_agent.predict, data)
++    return build_response(raw, kind, filename, width, height)
++
++
++async def status() -> AnalysisStatus:
++    info = await run_in_threadpool(land_use_agent.info)
++    return AnalysisStatus(
++        land_use=AgentStatus(
++            name="Land-use classifier",
++            connected=info["ready"],
++            model_loaded=info["loaded"],
++            device=info["device"],
++            message=info["message"],
++        )
++    )
+diff --git a/backend/app/services/land_use_agent.py b/backend/app/services/land_use_agent.py
+new file mode 100644
+index 0000000..08f07f4
+--- /dev/null
++++ b/backend/app/services/land_use_agent.py
+@@ -0,0 +1,100 @@
++"""The land-use agent (EuroSAT ResNet18), run inside this backend.
++
++The agent code lives in multi-agent-backend/agents/land_use_agent/. This module
++imports it once, on first use, and calls its prediction function directly - there
++is no separate service to start. torch is only imported then, so the rest of the
++backend works (and starts fast) even on a machine without torch.
++"""
++
++import importlib
++import importlib.util
++import sys
++import threading
++from pathlib import Path
++
++from fastapi import HTTPException
++
++from app import config
++from app.errors import ApiError
++
++AGENT_MODULE = "agents.land_use_agent.main"
++MODEL_FILE = Path("models") / "geoguard_eurosat_resnet18_best.pth"
++
++_lock = threading.Lock()
++_module = None  # the loaded agent module
++
++
++def reset() -> None:
++    """Forget the loaded agent (used by tests)."""
++    global _module
++    _module = None
++
++
++def torch_installed() -> bool:
++    return importlib.util.find_spec("torch") is not None
++
++
++def model_path() -> Path:
++    return Path(config.AGENTS_DIR) / MODEL_FILE
++
++
++def load():
++    """Import the agent (loads the model the first time). Raises ApiError if unavailable."""
++    global _module
++    if _module is not None:
++        return _module
++    with _lock:
++        if _module is not None:
++            return _module
++        if not torch_installed():
++            raise ApiError(
++                "The land-use model needs PyTorch. Run: pip install -r requirements.txt "
++                "in the backend folder, then restart the backend.",
++                503,
++            )
++        if not model_path().is_file():
++            raise ApiError(
++                f"The land-use model file was not found at {model_path()}. "
++                "Check AGENTS_DIR in backend/.env.",
++                503,
++            )
++        agents_dir = str(Path(config.AGENTS_DIR))
++        if agents_dir not in sys.path:
++            sys.path.insert(0, agents_dir)
++        try:
++            module = importlib.import_module(AGENT_MODULE)
++        except Exception:
++            raise ApiError("The land-use agent could not be started. Check the backend log.", 503)
++        if not getattr(module, "MODEL_LOADED", False):
++            raise ApiError("The land-use model could not be loaded. Check the backend log.", 503)
++        _module = module
++        return module
++
++
++def predict(image_bytes: bytes) -> dict:
++    """Run the agent on one image (blocking: call it from a worker thread)."""
++    module = load()
++    try:
++        return module.perform_prediction(image_bytes)
++    except HTTPException as problem:  # the agent reports bad input this way
++        if problem.status_code == 400:
++            detail = problem.detail if isinstance(problem.detail, str) else ""
++            raise ApiError(detail[:300] or "The image could not be analysed.", 422)
++        raise ApiError("The land-use analysis failed. Please try again later.", 502)
++    except Exception:
++        raise ApiError("The land-use analysis failed. Please try again later.", 502)
++
++
++def info() -> dict:
++    """What can be said about the agent without loading the model."""
++    if _module is not None:
++        return {"ready": True, "loaded": True, "device": str(getattr(_module, "DEVICE", "")) or None,
++                "message": "Ready."}
++    if not torch_installed():
++        return {"ready": False, "loaded": False, "device": None,
++                "message": "PyTorch is not installed in the backend (pip install -r requirements.txt)."}
++    if not model_path().is_file():
++        return {"ready": False, "loaded": False, "device": None,
++                "message": "The land-use model file was not found (check AGENTS_DIR)."}
++    return {"ready": True, "loaded": False, "device": None,
++            "message": "Ready. The model loads on first use."}
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 04208d3..c9f51f1 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -26,3 +26,6 @@ typing_extensions==4.16.0
+ uvicorn==0.55.0
+ watchfiles==1.3.0
+ websockets==17.4
++numpy>=1.26
++torch>=2.4,<3
++torchvision>=0.19,<1
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index ae1814a..215ea3d 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
+ 
+ from app import config, db
+ from app.main import app
+-from app.services import auth, geocoding, imagery
++from app.services import auth, geocoding, imagery, land_use_agent
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -101,3 +101,32 @@ def fake_nominatim(monkeypatch):
+         return received
+ 
+     return install
++
++
++@pytest.fixture(autouse=True)
++def isolated_land_use_agent():
++    """No test loads the real model unless it asks for it."""
++    land_use_agent.reset()
++    yield
++    land_use_agent.reset()
++
++
++@pytest.fixture
++def fake_land_use(monkeypatch):
++    """Install a fake land-use agent. `perform` receives the image bytes and
++    returns the agent's answer (or raises). Returns the list of calls it got."""
++    from types import SimpleNamespace
++
++    def install(perform):
++        calls: list[bytes] = []
++
++        def recording(image_bytes):
++            calls.append(image_bytes)
++            return perform(image_bytes)
++
++        land_use_agent._module = SimpleNamespace(
++            perform_prediction=recording, MODEL_LOADED=True, DEVICE="cpu"
++        )
++        return calls
++
++    return install
+diff --git a/backend/tests/test_analysis.py b/backend/tests/test_analysis.py
+new file mode 100644
+index 0000000..75f22dc
+--- /dev/null
++++ b/backend/tests/test_analysis.py
+@@ -0,0 +1,260 @@
++import io
++
++import pytest
++from fastapi import HTTPException
++from PIL import Image
++
++from app import config
++from app.services import land_use_agent
++
++URL = "/api/analysis/land-use"
++
++
++def picture(fmt="PNG", size=(120, 90)):
++    buffer = io.BytesIO()
++    Image.new("RGB", size, (30, 120, 40)).save(buffer, format=fmt)
++    return buffer.getvalue()
++
++
++def agent_answer(prediction="Forest", confidence=91.234, top=None):
++    top = top or [
++        {"class": prediction, "confidence": confidence},
++        {"class": "HerbaceousVegetation", "confidence": 5.5},
++        {"class": "River", "confidence": 1.2},
++    ]
++    return {
++        "agent": "Land-use Classification Agent",
++        "status": "completed",
++        "model": "EuroSAT ResNet18",
++        "prediction": prediction,
++        "confidence": confidence,
++        "top_3_predictions": top,
++        "image_size": {"width": 120, "height": 90},
++        "device": "cpu",
++    }
++
++
++def post(client, data=None, name="tile.png", kind="image/png", **form):
++    data = picture() if data is None else data
++    return client.post(URL, files={"image": (name, data, kind)}, data=form)
++
++
++# -------------------------------------------------------------- happy path
++def test_classifies_and_shapes_the_answer(client, fake_land_use):
++    calls = fake_land_use(lambda data: agent_answer())
++    sent = picture()
++
++    response = post(client, sent)
++
++    assert response.status_code == 200
++    body = response.json()
++    assert body["prediction"] == {
++        "code": "Forest", "label": "Forest", "group": "vegetation", "confidence": 91.2,
++    }
++    assert [item["label"] for item in body["top_predictions"]] == [
++        "Forest", "Herbaceous vegetation", "River",
++    ]
++    assert body["confidence_level"] == "high"
++    assert body["focus"]["type"] == "land-cover"
++    assert body["image_size"] == {"width": 120, "height": 90}
++    assert body["filename"] == "tile.png"
++    assert body["model"] == "EuroSAT ResNet18"
++    assert "image-level" in body["disclaimer"]
++    assert "forest" in body["summary"]
++    assert calls == [sent]  # the agent got exactly the uploaded picture
++
++
++def test_water_focus_when_the_best_match_is_water(client, fake_land_use):
++    fake_land_use(lambda data: agent_answer("SeaLake", 77.0, [
++        {"class": "SeaLake", "confidence": 77.0},
++        {"class": "River", "confidence": 12.0},
++        {"class": "Forest", "confidence": 4.0},
++    ]))
++
++    focus = post(client, analysis_type="water").json()["focus"]
++
++    assert focus["matched"] is True
++    assert focus["supporting_confidence"] == 89.0
++    assert focus["label"] == "Water bodies"
++
++
++def test_vegetation_focus_when_best_match_is_not_vegetation(client, fake_land_use):
++    fake_land_use(lambda data: agent_answer("Residential", 60.0, [
++        {"class": "Residential", "confidence": 60.0},
++        {"class": "Pasture", "confidence": 25.0},
++        {"class": "Industrial", "confidence": 8.0},
++    ]))
++
++    focus = post(client, analysis_type="vegetation").json()["focus"]
++
++    assert focus["matched"] is False
++    assert focus["supporting_confidence"] == 25.0
++    assert "pasture" in focus["message"]
++
++
++@pytest.mark.parametrize("confidence, level", [(95, "high"), (65, "moderate"), (30, "low")])
++def test_confidence_levels(client, fake_land_use, confidence, level):
++    fake_land_use(lambda data: agent_answer("Forest", confidence))
++
++    body = post(client).json()
++
++    assert body["confidence_level"] == level
++    assert any("not confident" in w for w in body["warnings"]) == (level == "low")
++
++
++@pytest.mark.parametrize("fmt", ["JPEG", "WEBP", "TIFF"])
++def test_other_formats_are_accepted(client, fake_land_use, fmt):
++    fake_land_use(lambda data: agent_answer())
++
++    assert post(client, picture(fmt), name="a." + fmt.lower(), kind="application/octet-stream").status_code == 200
++
++
++def test_filename_path_is_removed(client, fake_land_use):
++    fake_land_use(lambda data: agent_answer())
++
++    assert post(client, name="C:\\Users\\me\\Pictures\\tile.png").json()["filename"] == "tile.png"
++
++
++# ---------------------------------------------------------------- bad input
++def test_missing_image(client):
++    response = client.post(URL, data={})
++    assert response.status_code == 422
++    assert response.json() == {"error": "Upload a satellite image first."}
++
++
++def test_empty_file(client):
++    response = post(client, b"")
++    assert response.status_code == 422
++    assert "empty" in response.json()["error"]
++
++
++def test_not_an_image(client, fake_land_use):
++    calls = fake_land_use(lambda data: agent_answer())
++
++    response = post(client, b"this is not a picture")
++
++    assert response.status_code == 422
++    assert "could not be read" in response.json()["error"]
++    assert calls == []  # never reached the model
++
++
++def test_unsupported_image_format(client):
++    response = post(client, picture("GIF"), name="a.gif")
++    assert response.status_code == 422
++    assert "GIF" in response.json()["error"]
++
++
++def test_too_large(client, monkeypatch):
++    from app.services import analysis
++
++    monkeypatch.setattr(analysis, "MAX_UPLOAD_BYTES", 1000)
++    response = post(client, picture(size=(400, 400)))
++    assert response.status_code == 413
++
++
++@pytest.mark.parametrize("value", ["flood", "everything", " "])
++def test_analysis_type_is_checked(client, value):
++    response = post(client, analysis_type=value)
++    assert response.status_code == 422
++    if value == "flood":
++        assert "Flood Assessment" in response.json()["error"]
++
++
++# ------------------------------------------------------- agent trouble
++def test_agent_rejects_the_image(client, fake_land_use):
++    def reject(data):
++        raise HTTPException(status_code=400, detail="Invalid or unsupported image: x")
++
++    fake_land_use(reject)
++
++    response = post(client)
++
++    assert response.status_code == 422
++    assert "Invalid or unsupported image" in response.json()["error"]
++
++
++@pytest.mark.parametrize("problem", [
++    HTTPException(status_code=500, detail="Prediction failed: Traceback secret /srv/x"),
++    RuntimeError("secret /srv/x"),
++])
++def test_agent_crash_is_not_leaked(client, fake_land_use, problem):
++    def crash(data):
++        raise problem
++
++    fake_land_use(crash)
++
++    response = post(client)
++
++    assert response.status_code == 502
++    assert "secret" not in response.text
++
++
++@pytest.mark.parametrize("answer", [
++    {},
++    {"prediction": "Spaceport", "confidence": 90, "top_3_predictions": [{"class": "Spaceport", "confidence": 90}]},
++    {"prediction": "Forest", "confidence": 190, "top_3_predictions": [{"class": "Forest", "confidence": 190}]},
++    {"prediction": "Forest", "confidence": 90, "top_3_predictions": []},
++])
++def test_unexpected_agent_answer(client, fake_land_use, answer):
++    fake_land_use(lambda data: answer)
++
++    response = post(client)
++
++    assert response.status_code == 502
++    assert "unexpected answer" in response.json()["error"]
++
++
++# ------------------------------------------------- loading the agent / model
++def test_torch_missing_gives_a_clear_message(client, monkeypatch):
++    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: False)
++
++    response = post(client)
++
++    assert response.status_code == 503
++    assert "PyTorch" in response.json()["error"]
++
++
++def test_model_file_missing_gives_a_clear_message(client, monkeypatch, tmp_path):
++    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: True)
++    monkeypatch.setattr(config, "AGENTS_DIR", str(tmp_path))
++
++    response = post(client)
++
++    assert response.status_code == 503
++    assert "model file was not found" in response.json()["error"]
++
++
++# ------------------------------------------------------------------ status
++def test_status_before_first_use(client, monkeypatch, tmp_path):
++    (tmp_path / "models").mkdir()
++    (tmp_path / "models" / "geoguard_eurosat_resnet18_best.pth").write_bytes(b"x")
++    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: True)
++    monkeypatch.setattr(config, "AGENTS_DIR", str(tmp_path))
++
++    body = client.get("/api/analysis/status").json()["land_use"]
++
++    assert body["connected"] is True and body["model_loaded"] is False
++    assert "first use" in body["message"]
++
++
++def test_status_after_loading(client, fake_land_use):
++    fake_land_use(lambda data: agent_answer())
++
++    body = client.get("/api/analysis/status").json()["land_use"]
++
++    assert body["connected"] is True and body["model_loaded"] is True and body["device"] == "cpu"
++
++
++def test_status_without_torch(client, monkeypatch):
++    monkeypatch.setattr(land_use_agent, "torch_installed", lambda: False)
++
++    body = client.get("/api/analysis/status").json()["land_use"]
++
++    assert body["connected"] is False
++    assert "PyTorch" in body["message"]
++
++
++# -------------------------------------------------------------- sign-in
++def test_needs_sign_in(anon_client):
++    assert anon_client.post(URL, files={"image": ("a.png", picture(), "image/png")}).status_code == 401
++    assert anon_client.get("/api/analysis/status").status_code == 401
+diff --git a/backend/tests/test_land_use_real.py b/backend/tests/test_land_use_real.py
+new file mode 100644
+index 0000000..20eda43
+--- /dev/null
++++ b/backend/tests/test_land_use_real.py
+@@ -0,0 +1,33 @@
++"""Runs the real EuroSAT model. Skipped when torch is not installed."""
++import io
++
++import pytest
++from PIL import Image
++
++from app.services import land_use_agent
++
++pytest.importorskip("torch", reason="torch is not installed")
++
++pytestmark = pytest.mark.skipif(
++    not land_use_agent.model_path().is_file(), reason="model file is not in the repository"
++)
++
++
++def picture():
++    buffer = io.BytesIO()
++    Image.new("RGB", (64, 64), (30, 120, 40)).save(buffer, format="PNG")
++    return buffer.getvalue()
++
++
++def test_real_model_end_to_end(client):
++    response = client.post("/api/analysis/land-use", files={"image": ("t.png", picture(), "image/png")})
++
++    assert response.status_code == 200
++    body = response.json()
++    assert body["prediction"]["code"] in {
++        "AnnualCrop", "Forest", "HerbaceousVegetation", "Highway", "Industrial",
++        "Pasture", "PermanentCrop", "Residential", "River", "SeaLake",
++    }
++    assert 0 <= body["prediction"]["confidence"] <= 100
++    assert len(body["top_predictions"]) == 3
++    assert client.get("/api/analysis/status").json()["land_use"]["model_loaded"] is True
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 18af43f..783a345 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -2693,3 +2693,18 @@ textarea:focus-visible {
+     display: none;
+   }
+ }
++
++/* SATELLITE ANALYSIS RESULT */
++.analysis-result { display: grid; gap: 14px; }
++.analysis-headline { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
++.analysis-headline small { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .6px; }
++.analysis-headline h3 { margin: 2px 0 0; font-size: 26px; color: var(--navy); }
++.analysis-focus, .analysis-summary { margin: 0; font-size: 13px; line-height: 1.55; }
++.prediction-bars { display: grid; gap: 8px; }
++.prediction-row { display: grid; grid-template-columns: 150px 1fr 56px; align-items: center; gap: 10px; font-size: 12px; }
++.prediction-row strong { text-align: right; }
++.prediction-track { height: 10px; border-radius: 6px; background: #E8EEE8; overflow: hidden; }
++.prediction-track > div { height: 100%; border-radius: 6px; background: var(--teal); }
++.analysis-warnings { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.5; }
++.analysis-disclaimer { color: var(--muted); font-size: 11px; }
++@media (max-width: 650px) { .prediction-row { grid-template-columns: 110px 1fr 48px; } }
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 0a77305..f1609c1 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -641,40 +641,100 @@ function Dashboard({
+ // SATELLITE ANALYSIS PAGE
+ // ==========================================
+ 
+-function SatelliteAnalysis() {
++function SatelliteAnalysis({ navigate }) {
+   const [image, setImage] = useState(null);
+   const [analysisType, setAnalysisType] = useState("land-cover");
+-  const [resolution, setResolution] = useState("standard");
++  const [loading, setLoading] = useState(false);
+   const [message, setMessage] = useState("");
+-  const [submitted, setSubmitted] = useState(false);
++  const [result, setResult] = useState(null);
++  const [service, setService] = useState(null); // null = still checking
+ 
+-  function startAnalysis() {
++  // Is the land-use model service running?
++  useEffect(() => {
++    let cancelled = false;
++    async function check() {
++      try {
++        const response = await fetch(`${API_URL}/api/analysis/status`, {
++          credentials: "include",
++        });
++        if (!response.ok) notifySignedOut(response);
++        const data = await response.json().catch(() => ({}));
++        if (!cancelled) setService(response.ok ? data.land_use : { connected: false, message: "Unable to check the model service." });
++      } catch {
++        if (!cancelled) setService({ connected: false, message: "Unable to reach the GeoGuard server." });
++      }
++    }
++    check();
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  async function startAnalysis() {
++    if (loading) return;
+     if (!image) {
+       setMessage("Please upload a satellite image first.");
+-      setSubmitted(false);
++      setResult(null);
+       return;
+     }
+-    setSubmitted(true);
+-    setMessage("Your input is ready. Connect the GeoGuard analysis API to run the selected model and return real results.");
++
++    const form = new FormData();
++    form.append("image", image);
++    form.append("analysis_type", analysisType);
++
++    setLoading(true);
++    setMessage("");
++    setResult(null);
++
++    try {
++      const response = await fetch(`${API_URL}/api/analysis/land-use`, {
++        credentials: "include",
++        method: "POST",
++        body: form,
++      });
++      const data = await response.json().catch(() => ({}));
++      if (!response.ok) {
++        notifySignedOut(response);
++        setMessage(data.error || "Unable to analyse the image. Please try again.");
++        return;
++      }
++      setResult(data);
++      setService((current) => ({ ...(current || {}), connected: true, model_loaded: true }));
++    } catch {
++      setMessage(
++        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++      );
++    } finally {
++      setLoading(false);
++    }
+   }
+ 
++  const serviceReady = !!service?.connected;
++
+   return (
+     <>
+       <SectionHeading
+         eyebrow="IMAGERY INTELLIGENCE / PROCESSING WORKSPACE"
+         title="Satellite analysis"
+-        description="Prepare imagery, select an analysis objective, and review the processing requirements before running a model."
+-        action={<StatusBadge type="warning">Model integration required</StatusBadge>}
++        description="Upload a satellite image and classify its land use with the EuroSAT ResNet18 model."
++        action={
++          <StatusBadge type={service === null ? "neutral" : serviceReady ? "success" : "warning"}>
++            {service === null ? "Checking model…" : serviceReady ? "Model ready" : "Model unavailable"}
++          </StatusBadge>
++        }
++      />
++      <WorkflowSteps
++        steps={["Upload imagery", "Choose objective", "Run model", "Review output"]}
++        active={result ? 3 : loading ? 2 : image ? 1 : 0}
+       />
+-      <WorkflowSteps steps={["Upload imagery", "Configure analysis", "Run model", "Review output"]} active={image ? 1 : 0} />
+ 
+       <div className="analysis-layout">
+         <div className="analysis-main-column">
+-          <Panel title="01 · Input imagery" subtitle="Upload a satellite image for the selected workflow">
++          <Panel title="01 · Input imagery" subtitle="Upload a satellite image for classification">
+             <FileUpload
+               title="Drop satellite imagery here"
+-              description="Choose a JPG, JPEG, or PNG image from your computer."
+-              onFile={(file) => { setImage(file); setMessage(""); setSubmitted(false); }}
++              description="Choose a JPG, PNG, WEBP or TIFF image (up to 10 MB)."
++              onFile={(file) => { setImage(file); setMessage(""); setResult(null); }}
+             />
+             {image && (
+               <div className="selected-file-row">
+@@ -683,29 +743,27 @@ function SatelliteAnalysis() {
+                 <StatusBadge type="success">Ready</StatusBadge>
+               </div>
+             )}
+-            <div className="input-guidance"><strong>Input guidance</strong><span>Use clear, georeferenced imagery where possible. The actual model may require specific bands, dimensions, or file formats.</span></div>
++            <div className="input-guidance"><strong>Input guidance</strong><span>The model was trained on small Sentinel-2 satellite tiles (EuroSAT). Clear, top-down views of one kind of area work best.</span></div>
+           </Panel>
+ 
+-          <Panel title="02 · Analysis configuration" subtitle="Choose the task that best matches your monitoring objective">
++          <Panel title="02 · Analysis objective" subtitle="Choose what you want to look for">
+             <div className="analysis-type-grid">
+               {[
+                 { id: "land-cover", icon: "▦", title: "Land cover", text: "Classify land surface types" },
+-                { id: "water", icon: "≈", title: "Water bodies", text: "Identify rivers, lakes, and water" },
+-                { id: "vegetation", icon: "❋", title: "Vegetation", text: "Inspect vegetation coverage" },
+-                { id: "flood", icon: "⌁", title: "Flood extent", text: "Prepare flood-area mapping" },
++                { id: "water", icon: "≈", title: "Water bodies", text: "Check for rivers, lakes, and sea" },
++                { id: "vegetation", icon: "❋", title: "Vegetation", text: "Check for forest, crops, and grass" },
+               ].map((item) => (
+-                <button type="button" key={item.id} className={`analysis-type-card ${analysisType === item.id ? "selected" : ""}`} onClick={() => { setAnalysisType(item.id); setSubmitted(false); }}>
++                <button type="button" key={item.id} className={`analysis-type-card ${analysisType === item.id ? "selected" : ""}`} onClick={() => { setAnalysisType(item.id); setResult(null); }}>
+                   <span>{item.icon}</span><strong>{item.title}</strong><small>{item.text}</small>
+                 </button>
+               ))}
++              <button type="button" className="analysis-type-card" onClick={() => navigate("flood")}>
++                <span>⌁</span><strong>Flood extent</strong><small>Open Flood Assessment →</small>
++              </button>
+             </div>
+-            <div className="form-grid-two">
+-              <label className="form-field"><span>Processing profile</span><select className="form-control" value={resolution} onChange={(e) => setResolution(e.target.value)}><option value="standard">Standard review</option><option value="high">High-detail review</option><option value="fast">Fast preview (if supported)</option></select></label>
+-              <label className="form-field"><span>Output preference</span><select className="form-control" defaultValue="map"><option value="map">Map and summary</option><option value="mask">Classification mask</option><option value="both">Both outputs</option></select></label>
+-            </div>
+-            <div className="configuration-note"><strong>Before processing</strong><p>Confirm that the selected image matches the input requirements of your connected model. This screen currently prepares the request; it does not perform remote sensing inference by itself.</p></div>
+-            <button className="primary-button full-button" onClick={startAnalysis}>Prepare analysis request <span>→</span></button>
+-            {message && <p className={`notice-message ${submitted ? "notice-info" : ""}`}>{message}</p>}
++            <div className="configuration-note"><strong>What this does</strong><p>The model gives one answer for the whole image (image-level classification). It does not draw a map of where each land type occurs.</p></div>
++            <button className="primary-button full-button" onClick={startAnalysis} disabled={loading}>{loading ? "Analysing…" : "Run analysis"} <span>→</span></button>
++            {message && <p className="notice-message">{message}</p>}
+           </Panel>
+         </div>
+ 
+@@ -716,17 +774,46 @@ function SatelliteAnalysis() {
+           <Panel title="Workflow status" subtitle="Current request readiness">
+             <div className="status-list">
+               <div><span>Image selected</span><StatusBadge type={image ? "success" : "warning"}>{image ? "Ready" : "Pending"}</StatusBadge></div>
+-              <div><span>Analysis type</span><strong>{analysisType.replace("-", " ")}</strong></div>
+-              <div><span>Processing profile</span><strong>{resolution === "high" ? "High detail" : resolution === "standard" ? "Standard" : "Fast preview"}</strong></div>
+-              <div><span>Model service</span><StatusBadge type="warning">Not connected</StatusBadge></div>
++              <div><span>Objective</span><strong>{analysisType.replace("-", " ")}</strong></div>
++              <div><span>Model type</span><strong>EuroSAT ResNet18</strong></div>
++              <div><span>Model</span><StatusBadge type={service === null ? "neutral" : serviceReady ? "success" : "warning"}>{service === null ? "Checking" : serviceReady ? "Ready" : "Unavailable"}</StatusBadge></div>
+             </div>
++            {service && !serviceReady && <p className="notice-message">{service.message}</p>}
+           </Panel>
+-          <div className="help-card"><span>i</span><div><strong>What happens next?</strong><p>When the backend is connected, this page can send the image and configuration to the model, then display its map, metrics, and downloadable outputs.</p></div></div>
+         </aside>
+       </div>
+ 
+-      <Panel title="03 · Analysis output" subtitle="Model results will be displayed here after backend integration">
+-        <div className="results-placeholder"><div className="results-placeholder-icon">◈</div><div><strong>{submitted ? "Request prepared — awaiting model response" : "No analysis has been run"}</strong><p>{submitted ? "The frontend has validated that an image is selected. No classification or measurement has been generated." : "Upload an image and configure the analysis to prepare a request. Actual land-cover classes, masks, and measurements require a connected model."}</p></div><StatusBadge type="warning">No inference yet</StatusBadge></div>
++      <Panel title="03 · Analysis output" subtitle="Result returned by the land-use model">
++        {result ? (
++          <div className="analysis-result">
++            <div className="analysis-headline">
++              <div>
++                <small>Best match</small>
++                <h3>{result.prediction.label}</h3>
++              </div>
++              <StatusBadge type={result.confidence_level === "high" ? "success" : result.confidence_level === "moderate" ? "neutral" : "warning"}>
++                {result.prediction.confidence}% · {result.confidence_level} confidence
++              </StatusBadge>
++            </div>
++            <p className="analysis-focus"><strong>{result.focus.label}:</strong> {result.focus.message}</p>
++            <div className="prediction-bars">
++              {result.top_predictions.map((item) => (
++                <div key={item.code} className="prediction-row">
++                  <span>{item.label}</span>
++                  <div className="prediction-track"><div style={{ width: `${Math.max(item.confidence, 1)}%` }} /></div>
++                  <strong>{item.confidence}%</strong>
++                </div>
++              ))}
++            </div>
++            <p className="analysis-summary">{result.summary}</p>
++            <ul className="analysis-warnings">
++              {result.warnings.map((warning) => (<li key={warning}>{warning}</li>))}
++            </ul>
++            <small className="analysis-disclaimer">{result.disclaimer} Model: {result.model} · image {result.image_size.width} × {result.image_size.height}px.</small>
++          </div>
++        ) : (
++          <div className="results-placeholder"><div className="results-placeholder-icon">◈</div><div><strong>{loading ? "Analysing the image…" : "No analysis has been run"}</strong><p>{loading ? "The model is classifying your image." : "Upload an image, choose an objective and run the analysis to see the model's result."}</p></div><StatusBadge type="warning">{loading ? "Running" : "No result yet"}</StatusBadge></div>
++        )}
+       </Panel>
+     </>
+   );
+@@ -1833,13 +1920,16 @@ export default function App() {
+ 
+   function renderPage() {
+     // Every page that uses the backend needs a signed-in user.
+-    const needsSignIn = ["dashboard", "map"].includes(activePage) || activePage === "";
++    const needsSignIn = ["dashboard", "map", "satellite", "flood"].includes(activePage) || activePage === "";
+     if (locked && needsSignIn) {
+       return (
+         <SignInRequired
+           auth={auth}
+           onSignIn={signIn}
+-          title={activePage === "map" ? "Map explorer" : "The dashboard"}
++          title={
++            { map: "Map explorer", satellite: "Satellite analysis", flood: "Flood assessment" }[activePage] ||
++            "The dashboard"
++          }
+         />
+       );
+     }
+@@ -1886,7 +1976,7 @@ export default function App() {
+         );
+ 
+       case "satellite":
+-        return <SatelliteAnalysis />;
++        return <SatelliteAnalysis navigate={navigate} />;
+ 
+       case "flood":
+         return <FloodAssessment />;
+-- 
+2.43.0
+

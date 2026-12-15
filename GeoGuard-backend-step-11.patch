@@ -1,0 +1,104 @@
+From 3f1f5d0aaba1201ac37ac1722cfd0e3ac8d91d0c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 07:15:23 +0600
+Subject: [PATCH] Require Google sign-in for Dashboard, Map Explorer and place
+ search
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ backend/app/main.py        |  2 +-
+ backend/tests/test_auth.py |  8 +++-----
+ frontend/src/App.jsx       | 16 +++++++++++++++-
+ 3 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 6ce6959..cc6eab0 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -34,11 +34,11 @@ app.add_exception_handler(ApiError, api_error_handler)
+ app.add_exception_handler(RequestValidationError, validation_error_handler)
+ 
+ app.include_router(health.router)
+-app.include_router(search.router)
+ app.include_router(auth.router)
+ 
+ # These features need a signed-in user (see AUTH_REQUIRED in .env).
+ login_required = [Depends(require_user)]
++app.include_router(search.router, dependencies=login_required)
+ app.include_router(imagery.router, dependencies=login_required)
+ app.include_router(change_detection.router, dependencies=login_required)
+ app.include_router(reports.router, dependencies=login_required)
+diff --git a/backend/tests/test_auth.py b/backend/tests/test_auth.py
+index eff25de..a039cc3 100644
+--- a/backend/tests/test_auth.py
++++ b/backend/tests/test_auth.py
+@@ -518,10 +518,11 @@ PROTECTED = [
+     ("get", "/api/imagery?south=23&west=90&north=23.01&east=90.01&zoom=12", {}),
+     ("post", "/api/reports", {"json": {"location": {"lat": 1, "lon": 1}}}),
+     ("post", "/api/change-detection", {}),
++    ("get", "/api/search?q=dhaka", {}),
+ ]
+ 
+ 
+-@pytest.mark.parametrize("method, url, kwargs", PROTECTED, ids=["imagery", "reports", "change-detection"])
++@pytest.mark.parametrize("method, url, kwargs", PROTECTED, ids=["imagery", "reports", "change-detection", "search"])
+ def test_protected_features_need_a_sign_in(anon_client, method, url, kwargs):
+     response = getattr(anon_client, method)(url, **kwargs)
+ 
+@@ -529,11 +530,8 @@ def test_protected_features_need_a_sign_in(anon_client, method, url, kwargs):
+     assert response.json() == {"error": "Please sign in with Google to use this feature."}
+ 
+ 
+-def test_open_features_do_not_need_a_sign_in(anon_client, fake_nominatim):
+-    fake_nominatim(lambda request: httpx.Response(200, json=[]))
+-
++def test_open_features_do_not_need_a_sign_in(anon_client):
+     assert anon_client.get("/api/health").status_code == 200
+-    assert anon_client.get("/api/search", params={"q": "dhaka"}).status_code == 200
+     assert anon_client.get("/api/auth/me").status_code == 200
+ 
+ 
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 94b16ed..0a77305 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -308,13 +308,15 @@ function GeoMap({
+ 
+     try {
+       const response = await fetch(
+-        `${API_URL}/api/search?limit=1&q=${encodeURIComponent(search.trim())}`
++        `${API_URL}/api/search?limit=1&q=${encodeURIComponent(search.trim())}`,
++        { credentials: "include" }
+       );
+ 
+       // The backend always answers errors as { "error": "message" }.
+       const data = await response.json().catch(() => ({}));
+ 
+       if (!response.ok) {
++        notifySignedOut(response);
+         alert(data.error || "Unable to search for this location. Please try again.");
+         return;
+       }
+@@ -1830,6 +1832,18 @@ export default function App() {
+   }
+ 
+   function renderPage() {
++    // Every page that uses the backend needs a signed-in user.
++    const needsSignIn = ["dashboard", "map"].includes(activePage) || activePage === "";
++    if (locked && needsSignIn) {
++      return (
++        <SignInRequired
++          auth={auth}
++          onSignIn={signIn}
++          title={activePage === "map" ? "Map explorer" : "The dashboard"}
++        />
++      );
++    }
++
+     switch (activePage) {
+       case "map":
+         return (
+-- 
+2.43.0
+
