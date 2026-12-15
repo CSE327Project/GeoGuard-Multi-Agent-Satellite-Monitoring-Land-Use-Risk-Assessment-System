@@ -1,0 +1,1385 @@
+From c6937da0160e188b9d7d24610c85351537069df0 Mon Sep 17 00:00:00 2001
+Date: Thu, 10 Dec 2026 03:34:31 +0600
+Subject: [PATCH] Add change detection between two images (no ML model)
+
+- Backend: POST /api/change-detection validates both images (real JPG/PNG,
+  size and pixel limits) and the optional dates (YYYY-MM-DD, not in the future,
+  later date not before the earlier one), brings the images to a common size,
+  evens out overall brightness, compares them pixel by pixel at a chosen
+  sensitivity and returns the changed share, a change level, a scene-alignment
+  score, warnings and a red overlay PNG
+- React frontend: the Change Detection page sends the images and dates, shows
+  the result tiles, the overlay with a show/hide toggle, warnings and the
+  backend's error messages
+- Add 43 tests (111 total, no real network)
+
+---
+ backend/app/config.py                    |   7 +
+ backend/app/main.py                      |   3 +-
+ backend/app/models/change_detection.py   |  40 +++
+ backend/app/routes/change_detection.py   |  48 +++
+ backend/app/services/change_detection.py | 330 +++++++++++++++++
+ backend/tests/test_change_detection.py   | 430 +++++++++++++++++++++++
+ frontend/src/App.css                     |  71 ++++
+ frontend/src/App.jsx                     | 255 +++++++++++---
+ 8 files changed, 1131 insertions(+), 53 deletions(-)
+ create mode 100644 backend/app/models/change_detection.py
+ create mode 100644 backend/app/routes/change_detection.py
+ create mode 100644 backend/app/services/change_detection.py
+ create mode 100644 backend/tests/test_change_detection.py
+
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 7997509..968dd55 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -56,3 +56,10 @@ IMAGERY_TILE_URL = os.getenv(
+     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+ )
+ IMAGERY_TIMEOUT_SECONDS = float(os.getenv("IMAGERY_TIMEOUT_SECONDS", "10"))
++
++# Change detection (two uploaded images compared pixel by pixel).
++CHANGE_MAX_UPLOAD_MB = float(os.getenv("CHANGE_MAX_UPLOAD_MB", "10"))
++# Largest accepted picture, in pixels (width x height) - protects server memory.
++CHANGE_MAX_PIXELS = int(os.getenv("CHANGE_MAX_PIXELS", "40000000"))
++# Both images are shrunk so their longest side is at most this many pixels.
++CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 4dcf3fa..764d705 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -8,7 +8,7 @@ from app.errors import (
+     api_error_handler,
+     validation_error_handler,
+ )
+-from app.routes import health, imagery, search
++from app.routes import change_detection, health, imagery, search
+ 
+ app = FastAPI(title="GeoGuard API")
+ 
+@@ -25,3 +25,4 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
+ app.include_router(health.router)
+ app.include_router(search.router)
+ app.include_router(imagery.router)
++app.include_router(change_detection.router)
+diff --git a/backend/app/models/change_detection.py b/backend/app/models/change_detection.py
+new file mode 100644
+index 0000000..bc6b358
+--- /dev/null
++++ b/backend/app/models/change_detection.py
+@@ -0,0 +1,40 @@
++from pydantic import BaseModel
++
++
++class Size(BaseModel):
++    width: int
++    height: int
++
++
++class ImageInfo(BaseModel):
++    filename: str
++    width: int
++    height: int
++    date: str | None = None  # YYYY-MM-DD, when the user supplied it
++
++
++class Alignment(BaseModel):
++    # Similarity of the two scenes from -1 to 1 (1 = same layout). None if it
++    # could not be worked out, for example for a plain single-colour image.
++    score: float | None
++    label: str  # "good", "fair", "poor" or "unknown"
++
++
++class ChangeDetectionResponse(BaseModel):
++    method: str
++    sensitivity: str
++    before: ImageInfo
++    after: ImageInfo
++    days_between: int | None
++    working_size: Size
++    total_pixels: int
++    changed_pixels: int
++    changed_percent: float
++    change_level: str  # minimal, minor, moderate, significant or major
++    change_level_label: str
++    alignment: Alignment
++    warnings: list[str]
++    disclaimer: str
++    # PNG data URL, same shape as the earlier image: transparent everywhere
++    # except the changed pixels, which are red.
++    overlay: str
+diff --git a/backend/app/routes/change_detection.py b/backend/app/routes/change_detection.py
+new file mode 100644
+index 0000000..dba16f0
+--- /dev/null
++++ b/backend/app/routes/change_detection.py
+@@ -0,0 +1,48 @@
++import os
++
++from fastapi import APIRouter, File, Form, UploadFile
++from starlette.concurrency import run_in_threadpool
++
++from app.errors import ApiError
++from app.models.change_detection import ChangeDetectionResponse
++from app.services import change_detection as service
++
++router = APIRouter(prefix="/api", tags=["change-detection"])
++
++
++def _display_name(upload: UploadFile) -> str:
++    # Only the file name, never a path from the client; capped for the response.
++    return os.path.basename((upload.filename or "image").replace("\\", "/"))[:120]
++
++
++@router.post("/change-detection", response_model=ChangeDetectionResponse)
++async def change_detection(
++    before: UploadFile | None = File(None, description="Earlier image (JPG or PNG)"),
++    after: UploadFile | None = File(None, description="Later image (JPG or PNG)"),
++    before_date: str | None = Form(None, description="Earlier date, YYYY-MM-DD (optional)"),
++    after_date: str | None = Form(None, description="Later date, YYYY-MM-DD (optional)"),
++    sensitivity: str = Form("medium", description="low, medium or high"),
++):
++    """Compare two images of the same area and highlight where they differ."""
++    # Cheap checks first, so bad input never costs an image decode.
++    if before is None or after is None or not before.filename or not after.filename:
++        raise ApiError("Upload both the earlier and later images.", 422)
++    sensitivity = service.validate_sensitivity(sensitivity)
++    first_date = service.parse_date(before_date, "earlier")
++    second_date = service.parse_date(after_date, "later")
++    days_between = service.validate_dates(first_date, second_date)
++
++    before_bytes = await service.read_upload(before, "earlier")
++    after_bytes = await service.read_upload(after, "later")
++
++    return await run_in_threadpool(
++        service.analyze,
++        before_bytes,
++        after_bytes,
++        _display_name(before),
++        _display_name(after),
++        sensitivity,
++        first_date,
++        second_date,
++        days_between,
++    )
+diff --git a/backend/app/services/change_detection.py b/backend/app/services/change_detection.py
+new file mode 100644
+index 0000000..8faee48
+--- /dev/null
++++ b/backend/app/services/change_detection.py
+@@ -0,0 +1,330 @@
++"""Change detection between two satellite images, without any ML model.
++
++Steps:
++  1. validate both uploads (real JPG/PNG, size limits) and the optional dates
++  2. bring both images to the same size (the later one is stretched to the
++     earlier one's shape) and shrink them to a manageable working size
++  3. even out overall brightness differences between the two dates
++  4. compare pixel by pixel, keep the differences above the chosen sensitivity,
++     and clean away isolated specks
++  5. report the share of changed pixels and draw them as a red overlay
++
++This is a plain pixel comparison. It does not know what changed (forest to
++buildings, water to land...). Clouds, shadows, seasons and lighting differences
++show up as change too, which is why the response always carries a disclaimer.
++"""
++
++import base64
++import io
++import re
++import statistics
++from datetime import date, timedelta
++
++from PIL import (
++    Image,
++    ImageChops,
++    ImageFilter,
++    ImageOps,
++    ImageStat,
++    UnidentifiedImageError,
++)
++
++from app.config import (
++    CHANGE_MAX_PIXELS,
++    CHANGE_MAX_UPLOAD_MB,
++    CHANGE_WORKING_SIDE,
++)
++from app.errors import ApiError
++from app.models.change_detection import (
++    Alignment,
++    ChangeDetectionResponse,
++    ImageInfo,
++    Size,
++)
++
++MAX_UPLOAD_BYTES = int(CHANGE_MAX_UPLOAD_MB * 1024 * 1024)
++MAX_PIXELS = CHANGE_MAX_PIXELS
++WORKING_SIDE = CHANGE_WORKING_SIDE
++MIN_SIDE = 32
++ALLOWED_FORMATS = {"JPEG", "PNG"}
++
++# Smallest per-pixel colour difference (0-255) that counts as a change.
++SENSITIVITY_THRESHOLDS = {"low": 70, "medium": 45, "high": 28}
++
++# Images whose shapes differ by more than this are refused; by more than the
++# second value they are accepted with a warning (the later image is stretched).
++ASPECT_REJECT = 0.25
++ASPECT_WARN = 0.05
++
++# Largest brightness correction applied, so a real large change (for example a
++# flood) is not cancelled out by the correction.
++MAX_BRIGHTNESS_SHIFT = 25
++
++BLUR_RADIUS = 1.5
++NOISE_FILTER_SIZE = 5
++SIMILARITY_THUMBNAIL = 48
++
++MIN_DATE = date(1960, 1, 1)  # first weather satellite
++DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++
++OVERLAY_COLOR = (230, 57, 70, 170)
++
++DISCLAIMER = (
++    "This is a simple pixel comparison, not a land-cover analysis. Clouds, "
++    "shadows, seasons and lighting also appear as change. Use it as a first "
++    "look, not as a measurement."
++)
++
++# (upper limit in percent, code, label)
++CHANGE_LEVELS = [
++    (1, "minimal", "Very little change"),
++    (5, "minor", "Minor change"),
++    (15, "moderate", "Moderate change"),
++    (30, "significant", "Significant change"),
++    (101, "major", "Major change"),
++]
++
++
++# ---------------------------------------------------------------- validation
++
++
++def validate_sensitivity(value: str) -> str:
++    value = value.strip().lower()
++    if value not in SENSITIVITY_THRESHOLDS:
++        raise ApiError("Sensitivity must be low, medium or high.", 422)
++    return value
++
++
++def parse_date(value: str | None, label: str) -> date | None:
++    if value is None or not value.strip():
++        return None
++    value = value.strip()
++    if not DATE_PATTERN.match(value):
++        raise ApiError(
++            f"The {label} date is not valid. Use the format YYYY-MM-DD.", 422
++        )
++    try:
++        return date.fromisoformat(value)
++    except ValueError:
++        raise ApiError(f"The {label} date does not exist. Check the day and month.", 422)
++
++
++def validate_dates(
++    before: date | None, after: date | None, today: date | None = None
++) -> int | None:
++    """Check the two dates and return the number of days between them."""
++    today = today or date.today()
++    # One day of slack so a user whose local date is ahead of the server's
++    # is not rejected for choosing "today".
++    latest = today + timedelta(days=1)
++
++    for label, value in (("earlier", before), ("later", after)):
++        if value is None:
++            continue
++        if value < MIN_DATE:
++            raise ApiError(
++                f"The {label} date is too early. Satellite imagery starts in 1960.",
++                422,
++            )
++        if value > latest:
++            raise ApiError(f"The {label} date is in the future.", 422)
++
++    if before and after:
++        if after < before:
++            raise ApiError(
++                "The later image's date must not be before the earlier image's date.",
++                422,
++            )
++        return (after - before).days
++    return None
++
++
++async def read_upload(upload, label: str) -> bytes:
++    """Read an uploaded file, refusing a missing one or one that is too big."""
++    if upload is None or not getattr(upload, "filename", ""):
++        raise ApiError("Upload both the earlier and later images.", 422)
++    data = await upload.read(MAX_UPLOAD_BYTES + 1)
++    if len(data) > MAX_UPLOAD_BYTES:
++        raise ApiError(
++            f"The {label} image is too large. The limit is "
++            f"{MAX_UPLOAD_BYTES / (1024 * 1024):g} MB per image.",
++            413,
++        )
++    if not data:
++        raise ApiError(f"The {label} image file is empty.", 422)
++    return data
++
++
++def decode_image(data: bytes, label: str) -> Image.Image:
++    unreadable = ApiError(
++        f"The {label} image could not be read. Use a JPG or PNG picture.", 422
++    )
++    try:
++        image = Image.open(io.BytesIO(data))
++        if image.format not in ALLOWED_FORMATS:
++            raise ApiError(
++                f"The {label} image is a {image.format} file. Use a JPG or PNG picture.",
++                422,
++            )
++        width, height = image.size
++        if width * height > MAX_PIXELS:
++            raise ApiError(
++                f"The {label} image is too large ({width} x {height} pixels). "
++                "Use a smaller picture.",
++                413,
++            )
++        image.load()
++        image = ImageOps.exif_transpose(image)  # honour a phone's rotation flag
++    except ApiError:
++        raise
++    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError, ValueError):
++        raise unreadable
++
++    if min(image.size) < MIN_SIDE:
++        raise ApiError(
++            f"The {label} image is too small. Each side must be at least {MIN_SIDE} pixels.",
++            422,
++        )
++    return image.convert("RGB")
++
++
++# ---------------------------------------------------------------- analysis
++
++
++def _level(percent: float) -> tuple[str, str]:
++    for limit, code, label in CHANGE_LEVELS:
++        if percent < limit:
++            return code, label
++    return CHANGE_LEVELS[-1][1], CHANGE_LEVELS[-1][2]
++
++
++def _match_brightness(reference: Image.Image, image: Image.Image) -> Image.Image:
++    """Shift each colour channel of `image` towards `reference`'s average."""
++    reference_means = ImageStat.Stat(reference).mean
++    image_means = ImageStat.Stat(image).mean
++    bands = []
++    for band, wanted, actual in zip(image.split(), reference_means, image_means):
++        shift = round(wanted - actual)
++        shift = max(-MAX_BRIGHTNESS_SHIFT, min(MAX_BRIGHTNESS_SHIFT, shift))
++        table = [max(0, min(255, value + shift)) for value in range(256)]
++        bands.append(band.point(table))
++    return Image.merge("RGB", bands)
++
++
++def _similarity(first: Image.Image, second: Image.Image) -> Alignment:
++    """How alike the overall layout of the two scenes is (Pearson correlation)."""
++    size = (SIMILARITY_THUMBNAIL, SIMILARITY_THUMBNAIL)
++    one = list(first.convert("L").resize(size, Image.Resampling.BOX).getdata())
++    two = list(second.convert("L").resize(size, Image.Resampling.BOX).getdata())
++    try:
++        score = statistics.correlation(one, two)
++    except statistics.StatisticsError:  # a flat, single-colour image
++        return Alignment(score=None, label="unknown")
++    # Deliberately generous: a real change (a flood, a new building area) lowers
++    # the score too, and must not be mistaken for "a different place". Pictures
++    # of unrelated places score close to 0.
++    if score >= 0.5:
++        label = "good"
++    elif score >= 0.2:
++        label = "fair"
++    else:
++        label = "poor"
++    return Alignment(score=round(score, 3), label=label)
++
++
++def _changed_mask(before: Image.Image, after: Image.Image, threshold: int) -> Image.Image:
++    smooth_before = before.filter(ImageFilter.GaussianBlur(BLUR_RADIUS))
++    smooth_after = after.filter(ImageFilter.GaussianBlur(BLUR_RADIUS))
++    red, green, blue = ImageChops.difference(smooth_before, smooth_after).split()
++    # The biggest difference in any colour channel counts for each pixel.
++    strength = ImageChops.lighter(ImageChops.lighter(red, green), blue)
++    mask = strength.point([255 if v >= threshold else 0 for v in range(256)])
++    return mask.filter(ImageFilter.MedianFilter(NOISE_FILTER_SIZE))
++
++
++def _overlay_data_url(mask: Image.Image) -> str:
++    overlay = Image.new("RGBA", mask.size, (0, 0, 0, 0))
++    overlay.paste(Image.new("RGBA", mask.size, OVERLAY_COLOR), mask=mask)
++    buffer = io.BytesIO()
++    overlay.save(buffer, format="PNG", optimize=True)
++    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
++
++
++def analyze(
++    before_bytes: bytes,
++    after_bytes: bytes,
++    before_name: str,
++    after_name: str,
++    sensitivity: str,
++    before_date: date | None,
++    after_date: date | None,
++    days_between: int | None,
++) -> ChangeDetectionResponse:
++    before = decode_image(before_bytes, "earlier")
++    after = decode_image(after_bytes, "later")
++    warnings: list[str] = []
++
++    before_ratio = before.width / before.height
++    after_ratio = after.width / after.height
++    mismatch = abs(after_ratio / before_ratio - 1)
++    if mismatch > ASPECT_REJECT:
++        raise ApiError(
++            f"The two images have very different shapes ({before.width} x "
++            f"{before.height} and {after.width} x {after.height}). Use two "
++            "pictures of the same area with the same proportions.",
++            422,
++        )
++    if mismatch > ASPECT_WARN:
++        warnings.append(
++            "The two images have slightly different proportions, so the later "
++            "one was stretched to match the earlier one. Differences near the "
++            "edges may be unreliable."
++        )
++
++    scale = min(1.0, WORKING_SIDE / max(before.size))
++    work = (max(1, round(before.width * scale)), max(1, round(before.height * scale)))
++    small_before = before.resize(work, Image.Resampling.LANCZOS)
++    small_after = after.resize(work, Image.Resampling.LANCZOS)
++
++    alignment = _similarity(small_before, small_after)
++    if alignment.label == "poor":
++        warnings.append(
++            "The two images look very different overall. They may not show the "
++            "same place, so the result may not be meaningful."
++        )
++
++    small_after = _match_brightness(small_before, small_after)
++    mask = _changed_mask(small_before, small_after, SENSITIVITY_THRESHOLDS[sensitivity])
++
++    total = work[0] * work[1]
++    changed = mask.histogram()[255]
++    percent = round(changed / total * 100, 2)
++    code, label = _level(percent)
++
++    return ChangeDetectionResponse(
++        method="pixel-difference",
++        sensitivity=sensitivity,
++        before=ImageInfo(
++            filename=before_name,
++            width=before.width,
++            height=before.height,
++            date=before_date.isoformat() if before_date else None,
++        ),
++        after=ImageInfo(
++            filename=after_name,
++            width=after.width,
++            height=after.height,
++            date=after_date.isoformat() if after_date else None,
++        ),
++        days_between=days_between,
++        working_size=Size(width=work[0], height=work[1]),
++        total_pixels=total,
++        changed_pixels=changed,
++        changed_percent=percent,
++        change_level=code,
++        change_level_label=label,
++        alignment=alignment,
++        warnings=warnings,
++        disclaimer=DISCLAIMER,
++        overlay=_overlay_data_url(mask),
++    )
+diff --git a/backend/tests/test_change_detection.py b/backend/tests/test_change_detection.py
+new file mode 100644
+index 0000000..8b5973e
+--- /dev/null
++++ b/backend/tests/test_change_detection.py
+@@ -0,0 +1,430 @@
++import base64
++import io
++import random
++from datetime import date, timedelta
++
++import pytest
++from PIL import Image, ImageDraw
++
++from app.services import change_detection as service
++
++URL = "/api/change-detection"
++
++
++# ------------------------------------------------------------------ helpers
++
++
++def scene(size=(400, 300)):
++    """A small made-up landscape with some structure (field, buildings, river)."""
++    image = Image.new("RGB", size, (60, 120, 60))
++    draw = ImageDraw.Draw(image)
++    for x in range(0, size[0], 50):
++        draw.rectangle([x, 20, x + 20, 60], fill=(110, 110, 120))
++    draw.rectangle([0, 200, size[0], 230], fill=(40, 80, 160))
++    return image
++
++
++def with_block(image, box=(100, 100, 199, 199), color=(200, 180, 120)):
++    image = image.copy()
++    ImageDraw.Draw(image).rectangle(list(box), fill=color)
++    return image
++
++
++def noise(seed, size=(160, 120)):
++    rng = random.Random(seed)
++    return Image.frombytes(
++        "RGB", size, bytes(rng.randrange(256) for _ in range(size[0] * size[1] * 3))
++    )
++
++
++def encode(image, fmt="PNG", **options):
++    buffer = io.BytesIO()
++    image.save(buffer, format=fmt, **options)
++    return buffer.getvalue()
++
++
++def post(client, before, after, **data):
++    """POST two PIL images (or ready-made bytes) to the endpoint."""
++    files = {}
++    if before is not None:
++        content = before if isinstance(before, bytes) else encode(before)
++        files["before"] = ("before.png", content, "image/png")
++    if after is not None:
++        content = after if isinstance(after, bytes) else encode(after)
++        files["after"] = ("after.png", content, "image/png")
++    return client.post(URL, files=files or None, data=data)
++
++
++def overlay_of(body):
++    prefix = "data:image/png;base64,"
++    assert body["overlay"].startswith(prefix)
++    return Image.open(io.BytesIO(base64.b64decode(body["overlay"][len(prefix):])))
++
++
++def error_of(response):
++    assert set(response.json()) == {"error"}
++    return response.json()["error"]
++
++
++# ------------------------------------------------------------------ results
++
++
++def test_identical_images_show_no_change(client):
++    response = post(client, scene(), scene())
++
++    assert response.status_code == 200
++    body = response.json()
++    assert body["method"] == "pixel-difference"
++    assert body["changed_pixels"] == 0
++    assert body["changed_percent"] == 0
++    assert body["change_level"] == "minimal"
++    assert body["alignment"] == {"score": 1.0, "label": "good"}
++    assert body["warnings"] == []
++    assert body["working_size"] == {"width": 400, "height": 300}
++    assert body["total_pixels"] == 400 * 300
++    assert "not a land-cover analysis" in body["disclaimer"]
++    # Nothing changed, so the overlay is completely transparent.
++    assert overlay_of(body).getchannel("A").getbbox() is None
++
++
++def test_a_changed_block_is_measured_and_located(client):
++    before = scene()
++    after = with_block(before)  # 100 x 100 of a 400 x 300 picture = 8.33 %
++
++    response = post(client, before, after)
++
++    body = response.json()
++    assert response.status_code == 200
++    assert body["changed_percent"] == pytest.approx(100 * 100 / (400 * 300) * 100, abs=1.0)
++    assert body["changed_pixels"] == pytest.approx(10000, rel=0.1)
++    assert body["change_level"] == "moderate"
++    assert body["change_level_label"] == "Moderate change"
++
++    overlay = overlay_of(body)
++    assert overlay.mode == "RGBA"
++    assert overlay.size == (400, 300)
++    # The red area sits exactly on the changed block and nowhere else.
++    assert overlay.getchannel("A").getbbox() == (100, 100, 200, 200)
++    red, green, blue, alpha = overlay.getpixel((150, 150))
++    assert red > 200 and green < 100 and blue < 100 and 0 < alpha < 255
++    assert overlay.getpixel((10, 10)) == (0, 0, 0, 0)
++
++
++def test_response_echoes_names_sizes_and_dates(client):
++    response = post(
++        client,
++        scene(),
++        scene(),
++        before_date="2023-01-01",
++        after_date="2024-01-01",
++    )
++
++    body = response.json()
++    assert body["before"] == {
++        "filename": "before.png",
++        "width": 400,
++        "height": 300,
++        "date": "2023-01-01",
++    }
++    assert body["after"]["filename"] == "after.png"
++    assert body["after"]["date"] == "2024-01-01"
++    assert body["days_between"] == 365
++    assert body["sensitivity"] == "medium"
++
++
++def test_the_later_image_may_have_a_different_resolution(client):
++    before = scene((400, 300))
++    after = before.resize((800, 600), Image.Resampling.BICUBIC)  # same landscape, twice the pixels
++
++    response = post(client, before, after)
++
++    assert response.status_code == 200
++    assert response.json()["changed_percent"] < 1
++    assert response.json()["working_size"] == {"width": 400, "height": 300}
++
++
++def test_big_images_are_shrunk_to_the_working_size(client):
++    big = scene((2000, 1500))
++
++    response = post(client, big, big)
++
++    body = response.json()
++    assert response.status_code == 200
++    assert body["working_size"] == {"width": 1024, "height": 768}
++    assert body["before"]["width"] == 2000  # the report keeps the original size
++    assert overlay_of(body).size == (1024, 768)
++
++
++def test_jpeg_files_work_and_compression_noise_is_not_change(client):
++    before = encode(scene(), "JPEG", quality=70)
++    after = encode(scene(), "JPEG", quality=90)
++
++    response = post(client, before, after)
++
++    assert response.status_code == 200
++    assert response.json()["changed_percent"] < 1
++
++
++@pytest.mark.parametrize("mode", ["L", "RGBA", "P"])
++def test_other_colour_modes_are_accepted(client, mode):
++    picture = scene().convert(mode)
++
++    response = post(client, picture, picture)
++
++    assert response.status_code == 200
++    assert response.json()["changed_percent"] == 0
++
++
++def test_a_phone_photo_rotation_flag_is_respected(client):
++    exif = Image.Exif()
++    exif[0x0112] = 6  # "rotate 90 degrees" (what a portrait phone photo carries)
++    rotated = encode(scene((400, 300)), "JPEG", exif=exif)
++    upright = scene((300, 400))
++
++    response = post(client, rotated, upright)
++
++    assert response.status_code == 200
++    assert response.json()["before"]["width"] == 300
++    assert response.json()["before"]["height"] == 400
++
++
++def test_only_the_file_name_is_reported_not_a_client_path(client):
++    response = client.post(
++        URL,
++        files={
++            "before": ("C:\\Users\\me\\secret\\before.png", encode(scene()), "image/png"),
++            "after": ("../../etc/after.png", encode(scene()), "image/png"),
++        },
++    )
++
++    assert response.json()["before"]["filename"] == "before.png"
++    assert response.json()["after"]["filename"] == "after.png"
++
++
++# ------------------------------------------------------------------ shape and similarity
++
++
++def test_very_different_shapes_are_refused(client):
++    response = post(client, scene((400, 300)), scene((300, 400)))
++
++    assert response.status_code == 422
++    assert "different shapes" in error_of(response)
++
++
++def test_slightly_different_shapes_are_accepted_with_a_warning(client):
++    response = post(client, scene((400, 300)), scene((400, 280)))
++
++    assert response.status_code == 200
++    assert any("proportions" in w for w in response.json()["warnings"])
++
++
++def test_unrelated_pictures_get_a_poor_alignment_warning(client):
++    response = post(client, noise(1), noise(2))
++
++    body = response.json()
++    assert response.status_code == 200
++    assert body["alignment"]["label"] == "poor"
++    assert any("may not show the same place" in w for w in body["warnings"])
++
++
++def test_plain_single_colour_images_do_not_crash(client):
++    flat = Image.new("RGB", (100, 100), (90, 90, 90))
++
++    response = post(client, flat, flat)
++
++    assert response.status_code == 200
++    assert response.json()["alignment"] == {"score": None, "label": "unknown"}
++    assert response.json()["changed_percent"] == 0
++
++
++# ------------------------------------------------------------------ sensitivity and brightness
++
++
++def test_sensitivity_changes_how_much_is_flagged(client):
++    before = scene()
++    after = with_block(before, color=(95, 155, 95))  # only a slight brightening
++
++    results = {
++        level: post(client, before, after, sensitivity=level).json()["changed_percent"]
++        for level in ("low", "medium", "high")
++    }
++
++    assert results["low"] == 0
++    assert results["low"] <= results["medium"] <= results["high"]
++    assert results["high"] > 0
++
++
++def test_sensitivity_is_case_insensitive(client):
++    response = post(client, scene(), scene(), sensitivity=" HIGH ")
++
++    assert response.status_code == 200
++    assert response.json()["sensitivity"] == "high"
++
++
++def test_an_overall_brightness_difference_is_not_counted_as_change(client):
++    before = scene()
++    brighter = before.point([min(255, v + 30) for v in range(256)] * 3)
++
++    response = post(client, before, brighter, sensitivity="high")
++
++    assert response.status_code == 200
++    assert response.json()["changed_percent"] == 0
++
++
++def test_a_bad_sensitivity_is_refused(client):
++    response = post(client, scene(), scene(), sensitivity="extreme")
++
++    assert response.status_code == 422
++    assert error_of(response) == "Sensitivity must be low, medium or high."
++
++
++# ------------------------------------------------------------------ files
++
++
++@pytest.mark.parametrize("missing", ["before", "after", "both"])
++def test_both_images_are_required(client, missing):
++    first = None if missing in ("before", "both") else scene()
++    second = None if missing in ("after", "both") else scene()
++
++    response = post(client, first, second)
++
++    assert response.status_code == 422
++    assert error_of(response) == "Upload both the earlier and later images."
++
++
++def test_a_file_that_is_not_an_image_is_refused(client):
++    response = post(client, scene(), b"this is just text, not a picture")
++
++    assert response.status_code == 422
++    assert error_of(response) == (
++        "The later image could not be read. Use a JPG or PNG picture."
++    )
++
++
++def test_a_picture_in_another_format_is_refused(client):
++    gif = encode(scene(), "GIF")
++
++    response = post(client, gif, scene())
++
++    assert response.status_code == 422
++    message = error_of(response)
++    assert "earlier" in message and "GIF" in message
++
++
++def test_a_cut_off_png_is_refused_cleanly(client):
++    broken = encode(scene())[:300]
++
++    response = post(client, scene(), broken)
++
++    assert response.status_code == 422
++    assert "could not be read" in error_of(response)
++
++
++def test_an_empty_file_is_refused(client):
++    response = post(client, scene(), b"")
++
++    assert response.status_code == 422
++    assert "empty" in error_of(response) or "could not be read" in error_of(response)
++
++
++def test_a_too_small_picture_is_refused(client):
++    response = post(client, Image.new("RGB", (16, 16), "green"), scene())
++
++    assert response.status_code == 422
++    assert "too small" in error_of(response)
++
++
++def test_a_file_over_the_size_limit_is_refused(client, monkeypatch):
++    monkeypatch.setattr(service, "MAX_UPLOAD_BYTES", 1000)
++
++    response = post(client, noise(1), scene())
++
++    assert response.status_code == 413
++    assert "too large" in error_of(response)
++
++
++def test_a_picture_with_too_many_pixels_is_refused(client, monkeypatch):
++    monkeypatch.setattr(service, "MAX_PIXELS", 5000)
++
++    response = post(client, scene(), scene())
++
++    assert response.status_code == 413
++    assert "pixels" in error_of(response)
++
++
++# ------------------------------------------------------------------ dates
++
++
++def test_dates_are_optional(client):
++    response = post(client, scene(), scene())
++
++    assert response.status_code == 200
++    assert response.json()["before"]["date"] is None
++    assert response.json()["days_between"] is None
++
++
++def test_one_date_alone_is_fine(client):
++    response = post(client, scene(), scene(), after_date="2024-05-01")
++
++    assert response.status_code == 200
++    assert response.json()["after"]["date"] == "2024-05-01"
++    assert response.json()["days_between"] is None
++
++
++def test_two_images_from_the_same_day_are_allowed(client):
++    response = post(client, scene(), scene(), before_date="2024-05-01", after_date="2024-05-01")
++
++    assert response.status_code == 200
++    assert response.json()["days_between"] == 0
++
++
++def test_a_later_date_before_the_earlier_one_is_refused(client):
++    response = post(client, scene(), scene(), before_date="2024-05-02", after_date="2024-05-01")
++
++    assert response.status_code == 422
++    assert "must not be before" in error_of(response)
++
++
++@pytest.mark.parametrize("bad", ["05/01/2024", "2024-5-1", "yesterday", "20240501", "2024-W01-1"])
++def test_dates_must_be_written_year_month_day(client, bad):
++    response = post(client, scene(), scene(), before_date=bad)
++
++    assert response.status_code == 422
++    assert "YYYY-MM-DD" in error_of(response)
++
++
++def test_a_date_that_does_not_exist_is_refused(client):
++    response = post(client, scene(), scene(), after_date="2024-02-30")
++
++    assert response.status_code == 422
++    assert "does not exist" in error_of(response)
++
++
++def test_future_dates_are_refused(client):
++    future = (date.today() + timedelta(days=30)).isoformat()
++
++    response = post(client, scene(), scene(), after_date=future)
++
++    assert response.status_code == 422
++    assert "future" in error_of(response)
++
++
++def test_today_is_accepted(client):
++    today = date.today().isoformat()
++
++    response = post(client, scene(), scene(), after_date=today)
++
++    assert response.status_code == 200
++
++
++def test_dates_before_satellites_existed_are_refused(client):
++    response = post(client, scene(), scene(), before_date="1850-01-01")
++
++    assert response.status_code == 422
++    assert "too early" in error_of(response)
++
++
++def test_a_blank_date_counts_as_not_given(client):
++    response = post(client, scene(), scene(), before_date="  ", after_date="")
++
++    assert response.status_code == 200
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 8fe65eb..83b5797 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -2525,3 +2525,74 @@ textarea:focus-visible {
+     overflow: visible;
+   }
+ }
++
++/* =========================================================
++   CHANGE DETECTION RESULT
++========================================================= */
++
++.change-result-toolbar {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 12px;
++
++  margin: 16px 0 10px;
++}
++
++.change-toggle {
++  display: flex;
++  align-items: center;
++  gap: 7px;
++
++  color: var(--navy);
++  font-size: 11px;
++  font-weight: 700;
++  cursor: pointer;
++}
++
++.change-result-toolbar small {
++  color: var(--muted);
++  font-size: 10px;
++}
++
++.change-overlay-stage {
++  padding: 10px;
++  text-align: center;
++
++  border: 1px solid var(--border);
++  border-radius: 10px;
++  background: #F6F9F4;
++}
++
++/* The box wraps the picture exactly, so the red layer lines up with it. */
++.change-overlay-view {
++  position: relative;
++  display: inline-block;
++  max-width: 100%;
++  line-height: 0;
++}
++
++.change-overlay-view img:first-child {
++  display: block;
++  width: auto;
++  max-width: 100%;
++  height: auto;
++  max-height: 520px;
++}
++
++.change-overlay-view .change-overlay-layer {
++  position: absolute;
++  inset: 0;
++  width: 100%;
++  height: 100%;
++  max-height: none;
++  pointer-events: none;
++}
++
++.change-disclaimer {
++  margin: 12px 0 0;
++  color: var(--muted);
++  font-size: 10px;
++  line-height: 1.5;
++}
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 4ce1fd9..4cc0ced 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -942,21 +942,73 @@ function FloodAssessment() {
+ // CHANGE DETECTION PAGE
+ // ==========================================
+ 
++const ALIGNMENT_TEXT = {
++  good: "Good",
++  fair: "Fair",
++  poor: "Poor",
++  unknown: "Unknown",
++};
++
++function ChangeOverlayView({ afterUrl, overlay, showChanges }) {
++  return (
++    <div className="change-overlay-stage">
++      <div className="change-overlay-view">
++        <img src={afterUrl} alt="Later scene" />
++        {showChanges && (
++          <img
++            className="change-overlay-layer"
++            src={overlay}
++            alt="Detected changes highlighted in red"
++          />
++        )}
++      </div>
++    </div>
++  );
++}
++
+ function ChangeDetection() {
+   const [before, setBefore] = useState(null);
+   const [after, setAfter] = useState(null);
++  const [afterUrl, setAfterUrl] = useState("");
+   const [beforeDate, setBeforeDate] = useState("");
+   const [afterDate, setAfterDate] = useState("");
++  const [sensitivity, setSensitivity] = useState("medium");
+   const [message, setMessage] = useState("");
+-  const [prepared, setPrepared] = useState(false);
++  const [loading, setLoading] = useState(false);
++  const [result, setResult] = useState(null);
++  const [showChanges, setShowChanges] = useState(true);
+   const [split, setSplit] = useState(50);
++  const afterUrlRef = useRef("");
++
++  // Free the browser's copy of the later image when leaving the page.
++  useEffect(
++    () => () => {
++      if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
++    },
++    []
++  );
++
++  function clearResult() {
++    setResult(null);
++    setMessage("");
++  }
++
++  function chooseAfter(file) {
++    if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
++    afterUrlRef.current = URL.createObjectURL(file);
++    setAfterUrl(afterUrlRef.current);
++    setAfter(file);
++    clearResult();
++  }
++
++  async function compareImages() {
++    if (loading) return;
+ 
+-  function compareImages() {
+     if (!before || !after) {
+       setMessage(
+-        "Upload both the earlier and later images before preparing a comparison."
++        "Upload both the earlier and later images before comparing."
+       );
+-      setPrepared(false);
++      setResult(null);
+       return;
+     }
+ 
+@@ -968,14 +1020,45 @@ function ChangeDetection() {
+       setMessage(
+         "The after-image date must be later than or equal to the before-image date."
+       );
+-      setPrepared(false);
++      setResult(null);
+       return;
+     }
+ 
+-    setPrepared(true);
+-    setMessage(
+-      "Both images are selected and ready. A change-detection model is needed to align the scenes and calculate actual land-cover changes."
+-    );
++    const form = new FormData();
++    form.append("before", before);
++    form.append("after", after);
++    if (beforeDate) form.append("before_date", beforeDate);
++    if (afterDate) form.append("after_date", afterDate);
++    form.append("sensitivity", sensitivity);
++
++    setLoading(true);
++    setMessage("");
++    setResult(null);
++
++    try {
++      const response = await fetch(`${API_URL}/api/change-detection`, {
++        method: "POST",
++        body: form,
++      });
++
++      // The backend always answers errors as { "error": "message" }.
++      const data = await response.json().catch(() => ({}));
++
++      if (!response.ok) {
++        setMessage(
++          data.error || "Unable to compare the images. Please try again."
++        );
++        return;
++      }
++
++      setResult(data);
++    } catch {
++      setMessage(
++        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++      );
++    } finally {
++      setLoading(false);
++    }
+   }
+ 
+   return (
+@@ -983,8 +1066,8 @@ function ChangeDetection() {
+       <SectionHeading
+         eyebrow="TEMPORAL ANALYSIS / LAND-SURFACE CHANGE"
+         title="Change detection"
+-        description="Compare two satellite scenes to prepare a temporal change-analysis request."
+-        action={<StatusBadge type="warning">Analysis model required</StatusBadge>}
++        description="Compare two satellite scenes of the same area and highlight where they differ."
++        action={<StatusBadge type="success">Pixel comparison (no ML)</StatusBadge>}
+       />
+ 
+       <WorkflowSteps
+@@ -994,7 +1077,7 @@ function ChangeDetection() {
+           "Compare inputs",
+           "Inspect change map",
+         ]}
+-        active={prepared ? 2 : before && after ? 1 : before || after ? 1 : 0}
++        active={result ? 3 : loading ? 2 : before || after ? 1 : 0}
+       />
+ 
+       <div className="change-upload-grid">
+@@ -1007,8 +1090,7 @@ function ChangeDetection() {
+             description="Select the baseline satellite scene."
+             onFile={(file) => {
+               setBefore(file);
+-              setMessage("");
+-              setPrepared(false);
++              clearResult();
+             }}
+           />
+ 
+@@ -1020,7 +1102,7 @@ function ChangeDetection() {
+               value={beforeDate}
+               onChange={(e) => {
+                 setBeforeDate(e.target.value);
+-                setPrepared(false);
++                clearResult();
+               }}
+             />
+           </label>
+@@ -1039,11 +1121,7 @@ function ChangeDetection() {
+           <FileUpload
+             title="Upload later image"
+             description="Select the later satellite scene."
+-            onFile={(file) => {
+-              setAfter(file);
+-              setMessage("");
+-              setPrepared(false);
+-            }}
++            onFile={chooseAfter}
+           />
+ 
+           <label className="form-field date-field">
+@@ -1054,7 +1132,7 @@ function ChangeDetection() {
+               value={afterDate}
+               onChange={(e) => {
+                 setAfterDate(e.target.value);
+-                setPrepared(false);
++                clearResult();
+               }}
+             />
+           </label>
+@@ -1069,7 +1147,7 @@ function ChangeDetection() {
+ 
+       <Panel
+         title="03 · Comparison workspace"
+-        subtitle="Check the two inputs before sending them to a change-detection model"
++        subtitle="Check the two inputs, then run the comparison"
+       >
+         <div className="comparison-summary-row">
+           <div>
+@@ -1104,61 +1182,134 @@ function ChangeDetection() {
+             />
+ 
+             <div className="comparison-slider-caption">
+-              Divider position: {split}% · Visual input review only; this is
+-              not a computed change map.
++              Divider position: {split}% · Visual input review only; the
++              computed change map appears in the results below.
+             </div>
+           </div>
+         )}
+ 
+-        <button className="primary-button" onClick={compareImages}>
+-          Prepare comparison <span>→</span>
++        <label className="form-field date-field">
++          <span>Sensitivity</span>
++          <select
++            className="form-control"
++            value={sensitivity}
++            onChange={(e) => {
++              setSensitivity(e.target.value);
++              clearResult();
++            }}
++          >
++            <option value="low">Low – only strong changes</option>
++            <option value="medium">Medium</option>
++            <option value="high">High – include subtle changes</option>
++          </select>
++        </label>
++
++        <button
++          className="primary-button"
++          onClick={compareImages}
++          disabled={loading}
++        >
++          {loading ? "Comparing images..." : "Compare images"}{" "}
++          {!loading && <span>→</span>}
+         </button>
+ 
+-        {message && (
+-          <p className={`notice-message ${prepared ? "notice-info" : ""}`}>
+-            {message}
+-          </p>
+-        )}
++        {message && <p className="notice-message">{message}</p>}
+       </Panel>
+ 
+       <Panel
+         title="04 · Change-analysis results"
+-        subtitle="No change metrics are generated in the frontend-only version"
++        subtitle={
++          result
++            ? "Pixel-by-pixel comparison of the two scenes"
++            : "Compare the two scenes to see where they differ"
++        }
+       >
+         <div className="info-tile-grid three">
+           <InfoTile
+             label="Changed area"
+-            value="— km²"
+-            detail="Awaiting model"
++            value={result ? `${result.changed_percent.toFixed(1)}%` : "— %"}
++            detail={
++              result
++                ? `${result.change_level_label} · share of the scene`
++                : "Not compared yet"
++            }
+           />
+           <InfoTile
+             label="Change classes"
+             value="—"
+-            detail="Awaiting model"
++            detail="Needs the ML model"
+           />
+           <InfoTile
+             label="Scene alignment"
+-            value="Pending"
+-            detail="Not processed"
+-            tone="warning"
++            value={result ? ALIGNMENT_TEXT[result.alignment.label] : "Pending"}
++            detail={
++              result
++                ? result.alignment.score == null
++                  ? "Could not be measured"
++                  : `Similarity ${result.alignment.score.toFixed(2)}`
++                : "Not processed"
++            }
++            tone={
++              !result || result.alignment.label === "poor"
++                ? "warning"
++                : "neutral"
++            }
+           />
+         </div>
+ 
+-        <div className="results-placeholder compact">
+-          <div className="results-placeholder-icon">▣</div>
+-          <div>
+-            <strong>
+-              {prepared
+-                ? "Comparison request prepared"
+-                : "Waiting for two input scenes"}
+-            </strong>
+-            <p>
+-              {prepared
+-                ? "The two images are selected. The frontend has not performed image registration, pixel comparison, or change classification."
+-                : "Connect a change-detection model to produce a change mask, area statistics, and an interpretable summary."}
+-            </p>
++        {result ? (
++          <>
++            <div className="change-result-toolbar">
++              <label className="change-toggle">
++                <input
++                  type="checkbox"
++                  checked={showChanges}
++                  onChange={(e) => setShowChanges(e.target.checked)}
++                />
++                Highlight changes in red
++              </label>
++              <small>
++                {result.changed_pixels.toLocaleString()} of{" "}
++                {result.total_pixels.toLocaleString()} pixels differ · compared
++                at {result.working_size.width} × {result.working_size.height}
++                {result.days_between != null &&
++                  ` · ${result.days_between} days apart`}
++              </small>
++            </div>
++
++            <ChangeOverlayView
++              afterUrl={afterUrl}
++              overlay={result.overlay}
++              showChanges={showChanges}
++            />
++
++            {result.warnings.map((warning) => (
++              <p className="notice-message" key={warning}>
++                {warning}
++              </p>
++            ))}
++
++            <p className="change-disclaimer">{result.disclaimer}</p>
++          </>
++        ) : (
++          <div className="results-placeholder compact">
++            <div className="results-placeholder-icon">▣</div>
++            <div>
++              <strong>
++                {loading
++                  ? "Comparing the images…"
++                  : before && after
++                    ? "Ready to compare"
++                    : "Waiting for two input scenes"}
++              </strong>
++              <p>
++                {loading
++                  ? "Aligning the scenes and measuring the differences."
++                  : "Upload both scenes and press Compare images. GeoGuard compares them pixel by pixel and highlights where they differ. Land-cover change classes need the ML model."}
++              </p>
++            </div>
+           </div>
+-        </div>
++        )}
+       </Panel>
+     </>
+   );
+-- 
+2.43.0
+
