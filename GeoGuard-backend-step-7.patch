@@ -1,0 +1,736 @@
+From b9c1b9a12b1419397463407f3582ac6cf696646d Mon Sep 17 00:00:00 2001
+Date: Thu, 10 Dec 2026 09:31:06 +0600
+Subject: [PATCH] Add report generation backend (POST /api/reports), built
+ without any LLM
+
+---
+ backend/app/config.py             |   5 +
+ backend/app/main.py               |   3 +-
+ backend/app/models/report.py      |  79 +++++++++
+ backend/app/routes/reports.py     |  11 ++
+ backend/app/services/geocoding.py |  42 +++++
+ backend/app/services/report.py    | 222 ++++++++++++++++++++++++
+ backend/tests/test_reports.py     | 277 ++++++++++++++++++++++++++++++
+ 7 files changed, 638 insertions(+), 1 deletion(-)
+ create mode 100644 backend/app/models/report.py
+ create mode 100644 backend/app/routes/reports.py
+ create mode 100644 backend/app/services/report.py
+ create mode 100644 backend/tests/test_reports.py
+
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 968dd55..106dbc5 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -63,3 +63,8 @@ CHANGE_MAX_UPLOAD_MB = float(os.getenv("CHANGE_MAX_UPLOAD_MB", "10"))
+ CHANGE_MAX_PIXELS = int(os.getenv("CHANGE_MAX_PIXELS", "40000000"))
+ # Both images are shrunk so their longest side is at most this many pixels.
+ CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))
++
++# Reverse geocoding (coordinates -> nearest place name) for reports.
++NOMINATIM_REVERSE_URL = os.getenv(
++    "NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse"
++)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 764d705..9957693 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -8,7 +8,7 @@ from app.errors import (
+     api_error_handler,
+     validation_error_handler,
+ )
+-from app.routes import change_detection, health, imagery, search
++from app.routes import change_detection, health, imagery, reports, search
+ 
+ app = FastAPI(title="GeoGuard API")
+ 
+@@ -26,3 +26,4 @@ app.include_router(health.router)
+ app.include_router(search.router)
+ app.include_router(imagery.router)
+ app.include_router(change_detection.router)
++app.include_router(reports.router)
+diff --git a/backend/app/models/report.py b/backend/app/models/report.py
+new file mode 100644
+index 0000000..98688f2
+--- /dev/null
++++ b/backend/app/models/report.py
+@@ -0,0 +1,79 @@
++import re
++from datetime import date
++from typing import Literal
++
++from pydantic import BaseModel, ConfigDict, Field, field_validator
++
++
++class LatLon(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    lat: float = Field(ge=-90, le=90)
++    lon: float = Field(ge=-180, le=180)
++
++
++class ChangeSummary(BaseModel):
++    """The numbers from a finished change-detection run (POST /api/change-detection).
++
++    The frontend passes back what it received, so the report only ever states
++    results that were really computed."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    changed_percent: float = Field(ge=0, le=100)
++    change_level_label: str = Field(min_length=1, max_length=60)
++    sensitivity: Literal["low", "medium", "high"]
++    before_date: date | None = None
++    after_date: date | None = None
++    days_between: int | None = Field(default=None, ge=0, le=40000)
++    alignment_label: str | None = Field(default=None, max_length=60)
++    alignment_score: float | None = Field(default=None, ge=-1, le=1)
++    changed_pixels: int | None = Field(default=None, ge=0)
++    total_pixels: int | None = Field(default=None, ge=0)
++    warnings: list[str] = Field(default_factory=list, max_length=10)
++
++    @field_validator("warnings")
++    @classmethod
++    def _short_warnings(cls, value: list[str]) -> list[str]:
++        return [_one_line(item)[:300] for item in value]
++
++
++def _one_line(text: str) -> str:
++    return re.sub(r"\s+", " ", text).strip()
++
++
++class ReportRequest(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    title: str = Field(default="GeoGuard Monitoring Report", max_length=120)
++    location: LatLon
++    layer: Literal["satellite", "street", "terrain"] = "satellite"
++    include_map: bool = True
++    include_workflow: bool = True
++    include_limitations: bool = True
++    change_detection: ChangeSummary | None = None
++    include_summary: bool = True
++
++    @field_validator("title")
++    @classmethod
++    def _clean_title(cls, value: str) -> str:
++        value = _one_line(value)
++        if not value:
++            raise ValueError("The report title cannot be empty.")
++        return value
++
++
++class ReportSection(BaseModel):
++    id: str
++    title: str
++    body: str
++
++
++class ReportResponse(BaseModel):
++    title: str
++    generated_at: str
++    place_name: str | None
++    sections: list[ReportSection]
++    warnings: list[str]
++    # The whole report as plain text - what the "Download text report" button saves.
++    text: str
+diff --git a/backend/app/routes/reports.py b/backend/app/routes/reports.py
+new file mode 100644
+index 0000000..120f681
+--- /dev/null
++++ b/backend/app/routes/reports.py
+@@ -0,0 +1,11 @@
++from fastapi import APIRouter
++
++from app.models.report import ReportRequest, ReportResponse
++from app.services import report
++
++router = APIRouter(prefix="/api", tags=["reports"])
++
++
++@router.post("/reports", response_model=ReportResponse)
++async def create_report(request: ReportRequest):
++    return await report.build_report(request)
+diff --git a/backend/app/services/geocoding.py b/backend/app/services/geocoding.py
+index 9f0f714..19de41a 100644
+--- a/backend/app/services/geocoding.py
++++ b/backend/app/services/geocoding.py
+@@ -13,6 +13,7 @@ import httpx
+ from app.config import (
+     GEOCODER_TIMEOUT_SECONDS,
+     GEOCODER_USER_AGENT,
++    NOMINATIM_REVERSE_URL,
+     NOMINATIM_URL,
+ )
+ from app.errors import ApiError
+@@ -27,12 +28,14 @@ MIN_SECONDS_BETWEEN_REQUESTS = 1.0
+ _transport: httpx.AsyncBaseTransport | None = None
+ 
+ _cache: dict[tuple[str, int], tuple[float, list[Place]]] = {}
++_reverse_cache: dict[tuple[float, float], tuple[float, str | None]] = {}
+ _next_request_at = 0.0
+ 
+ 
+ def clear_cache() -> None:
+     global _next_request_at
+     _cache.clear()
++    _reverse_cache.clear()
+     _next_request_at = 0.0
+ 
+ 
+@@ -140,3 +143,42 @@ async def search_places(query: str, limit: int = 5) -> list[Place]:
+     places = [p for p in (_parse_place(item) for item in raw_results) if p]
+     _cache_put(key, places)
+     return places
++
++
++async def reverse_place(lat: float, lon: float) -> str | None:
++    """Name of the place at a coordinate (used in reports). None if there is none."""
++    key = (round(lat, 4), round(lon, 4))
++    entry = _reverse_cache.get(key)
++    if entry is not None and time.monotonic() - entry[0] <= CACHE_TTL_SECONDS:
++        return entry[1]
++
++    await _wait_for_turn()
++
++    try:
++        async with httpx.AsyncClient(
++            timeout=GEOCODER_TIMEOUT_SECONDS,
++            headers={"User-Agent": GEOCODER_USER_AGENT},
++            transport=_transport,
++        ) as client:
++            response = await client.get(
++                NOMINATIM_REVERSE_URL,
++                params={"format": "jsonv2", "lat": lat, "lon": lon, "zoom": 14},
++            )
++    except httpx.HTTPError:
++        raise ApiError("Place lookup is unavailable right now.", 502)
++
++    if response.status_code != 200:
++        raise ApiError("Place lookup is unavailable right now.", 502)
++
++    try:
++        data = response.json()
++    except ValueError:
++        raise ApiError("Place lookup returned an unreadable response.", 502)
++
++    name = data.get("display_name") if isinstance(data, dict) else None
++    name = name.strip() if isinstance(name, str) and name.strip() else None
++    # Nominatim answers {"error": "Unable to geocode"} for open sea / empty areas.
++    if len(_reverse_cache) >= CACHE_MAX_ENTRIES:
++        del _reverse_cache[min(_reverse_cache, key=lambda k: _reverse_cache[k][0])]
++    _reverse_cache[key] = (time.monotonic(), name)
++    return name
+diff --git a/backend/app/services/report.py b/backend/app/services/report.py
+new file mode 100644
+index 0000000..f12ce71
+--- /dev/null
++++ b/backend/app/services/report.py
+@@ -0,0 +1,222 @@
++"""Builds the GeoGuard monitoring report from facts the backend really has.
++
++No AI or LLM service is involved: every sentence is assembled by plain code and
++fixed templates from the request, so the report can never contain invented
++measurements and works offline (apart from the optional place-name lookup)."""
++
++from datetime import datetime, timezone
++
++from app.errors import ApiError
++from app.models.report import (
++    ChangeSummary,
++    ReportRequest,
++    ReportResponse,
++    ReportSection,
++)
++from app.services import geocoding
++
++LAYER_NAMES = {
++    "satellite": "Satellite Imagery",
++    "street": "Street Map",
++    "terrain": "Terrain",
++}
++
++LIMITATIONS = [
++    "Flood assessment and satellite analysis have not been run: they need the GeoGuard machine-learning models, which are not connected yet.",
++    "Change detection compares two images pixel by pixel. It shows where the pictures differ, not what changed or why, and differences in lighting, season, clouds or camera angle also show up.",
++    "The changed-area figure is a share of the compared image, not a measured area in square kilometres.",
++    "Map imagery comes from third-party providers (Esri, OpenStreetMap, OpenTopoMap) and may be out of date.",
++    "This report is a monitoring aid, not a verified environmental or engineering assessment.",
++]
++
++
++def _change_lines(change: ChangeSummary) -> list[str]:
++    lines = [
++        f"Changed area: {change.changed_percent:.2f}% of the compared image ({change.change_level_label})",
++        f"Sensitivity: {change.sensitivity}",
++    ]
++    if change.changed_pixels is not None and change.total_pixels:
++        lines.append(f"Pixels that differ: {change.changed_pixels:,} of {change.total_pixels:,}")
++    if change.before_date and change.after_date:
++        gap = f" ({change.days_between} days apart)" if change.days_between is not None else ""
++        lines.append(f"Image dates: {change.before_date} to {change.after_date}{gap}")
++    if change.alignment_label:
++        score = f", score {change.alignment_score:.2f}" if change.alignment_score is not None else ""
++        lines.append(f"Image alignment: {change.alignment_label}{score}")
++    lines += [f"Warning: {warning}" for warning in change.warnings]
++    return lines
++
++
++def _summary_text(request: ReportRequest, place_name: str | None) -> str:
++    """A short plain-language summary written by fixed rules from the report's own facts."""
++    where = f"{request.location.lat:.4f}, {request.location.lon:.4f}"
++    if place_name:
++        where += f" (near {place_name})"
++    sentences = [
++        f"This report covers the monitoring point at {where}, shown on the {LAYER_NAMES[request.layer]} map layer."
++    ]
++
++    change = request.change_detection
++    if change is None:
++        sentences.append("No image comparison (change detection) was run for this report.")
++    else:
++        dates = ""
++        if change.before_date and change.after_date:
++            dates = f" dated {change.before_date} and {change.after_date}"
++            if change.days_between is not None:
++                dates += f" ({change.days_between} days apart)"
++        sentences.append(
++            f"Two images{dates} were compared at {change.sensitivity} sensitivity: "
++            f"{change.changed_percent:.2f}% of the compared image differs, which is rated \"{change.change_level_label.lower()}\"."
++        )
++        if change.alignment_label and change.alignment_label.lower() in ("poor", "fair"):
++            sentences.append(
++                f"The two images lined up {change.alignment_label.lower()}ly, so this result should be treated with extra caution."
++            )
++        if change.warnings:
++            count = len(change.warnings)
++            sentences.append(
++                f"The comparison raised {count} warning{'s' if count != 1 else ''}, listed below."
++            )
++        sentences.append(
++            "The percentage shows how much of the picture differs, not what changed or why."
++        )
++
++    sentences.append(
++        "Flood assessment and satellite analysis have not been run, so this report makes no statement about flood risk or land cover."
++    )
++    return " ".join(sentences)
++
++
++def _next_steps(request: ReportRequest) -> list[str]:
++    steps: list[str] = []
++    change = request.change_detection
++    if change is None:
++        steps.append(
++            "Upload two images of the same area on the Change Detection page and compare them."
++        )
++    else:
++        if change.alignment_label and change.alignment_label.lower() in ("poor", "fair"):
++            steps.append(
++                "Use two images of the same place with the same zoom and orientation, then compare again."
++            )
++        if change.warnings:
++            steps.append("Read the comparison warnings before relying on the result.")
++        level = change.change_level_label.lower()
++        if "significant" in level or "major" in level:
++            steps.append(
++                "Look at the highlighted areas on the overlay yourself and check them against other sources before drawing conclusions."
++            )
++    steps.append(
++        "Run the flood assessment and satellite analysis once the GeoGuard models are connected."
++    )
++    return steps
++
++
++def _render_text(title: str, generated: str, sections: list[ReportSection]) -> str:
++    blocks = [f"{section.title.upper()}\n{section.body}" for section in sections]
++    return (
++        "GEOGUARD | EARTH INTELLIGENCE\n"
++        f"{title}\n"
++        f"Generated: {generated}\n\n"
++        + "\n\n".join(blocks)
++        + "\n\nEND OF REPORT"
++    )
++
++
++async def build_report(request: ReportRequest) -> ReportResponse:
++    warnings: list[str] = []
++    generated_dt = datetime.now(timezone.utc)
++    generated = generated_dt.strftime("%Y-%m-%d %H:%M UTC")
++
++    place_name = None
++    if request.include_map:
++        try:
++            place_name = await geocoding.reverse_place(
++                request.location.lat, request.location.lon
++            )
++        except ApiError:
++            warnings.append("The nearest place name could not be looked up.")
++
++    sections: list[ReportSection] = []
++
++    if request.include_summary:
++        sections.append(
++            ReportSection(
++                id="summary",
++                title="Summary",
++                body=_summary_text(request, place_name)
++                + "\n\nThis summary is put together automatically from the information in this report using fixed rules.",
++            )
++        )
++
++    if request.include_map:
++        sections.append(
++            ReportSection(
++                id="map",
++                title="Map information",
++                body="\n".join(
++                    [
++                        f"Latitude: {request.location.lat:.6f}",
++                        f"Longitude: {request.location.lon:.6f}",
++                        f"Nearest place: {place_name or 'Not available'}",
++                        f"Selected map layer: {LAYER_NAMES[request.layer]}",
++                    ]
++                ),
++            )
++        )
++
++    if request.include_workflow:
++        change = request.change_detection
++        sections.append(
++            ReportSection(
++                id="workflow",
++                title="Workflow status",
++                body="\n".join(
++                    [
++                        "Flood assessment: Not processed",
++                        "Satellite analysis: Not processed",
++                        "Change detection: "
++                        + ("Completed (details below)" if change else "Not processed"),
++                    ]
++                ),
++            )
++        )
++        if change:
++            sections.append(
++                ReportSection(
++                    id="change_detection",
++                    title="Change detection results",
++                    body="\n".join(_change_lines(change)),
++                )
++            )
++
++    if request.include_summary:
++        sections.append(
++            ReportSection(
++                id="next_steps",
++                title="Suggested next steps",
++                body="\n".join(f"- {step}" for step in _next_steps(request)),
++            )
++        )
++
++    if request.include_limitations:
++        sections.append(
++            ReportSection(
++                id="limitations",
++                title="Data and model limitations",
++                body="\n".join(f"- {item}" for item in LIMITATIONS),
++            )
++        )
++
++    if not sections:
++        raise ApiError("Choose at least one section to include in the report.", 422)
++
++    return ReportResponse(
++        title=request.title,
++        generated_at=generated_dt.isoformat(timespec="seconds"),
++        place_name=place_name,
++        sections=sections,
++        warnings=warnings,
++        text=_render_text(request.title, generated, sections),
++    )
+diff --git a/backend/tests/test_reports.py b/backend/tests/test_reports.py
+new file mode 100644
+index 0000000..69dbb5a
+--- /dev/null
++++ b/backend/tests/test_reports.py
+@@ -0,0 +1,277 @@
++import httpx
++import pytest
++
++PLACE = {"display_name": "Gazipur, Dhaka Division, Bangladesh"}
++
++CHANGE = {
++    "changed_percent": 6.25,
++    "change_level_label": "Moderate change",
++    "sensitivity": "medium",
++    "before_date": "2023-01-01",
++    "after_date": "2024-01-01",
++    "days_between": 365,
++    "alignment_label": "Good",
++    "alignment_score": 0.91,
++    "changed_pixels": 62500,
++    "total_pixels": 1000000,
++    "warnings": ["Images have different resolutions."],
++}
++
++
++def body(**overrides):
++    data = {"title": "Test report", "location": {"lat": 23.8758, "lon": 90.4065}, "layer": "terrain"}
++    data.update(overrides)
++    return data
++
++
++def nominatim_ok(request):
++    return httpx.Response(200, json=PLACE)
++
++
++def section(data, section_id):
++    return next((s for s in data["sections"] if s["id"] == section_id), None)
++
++
++# ------------------------------------------------------------ plain report
++def test_report_has_the_default_sections_and_the_looked_up_place(client, fake_nominatim):
++    requests = fake_nominatim(nominatim_ok)
++
++    response = client.post("/api/reports", json=body())
++
++    assert response.status_code == 200
++    data = response.json()
++    assert [s["id"] for s in data["sections"]] == ["summary", "map", "workflow", "next_steps", "limitations"]
++    assert data["place_name"] == "Gazipur, Dhaka Division, Bangladesh"
++    map_body = section(data, "map")["body"]
++    assert "Latitude: 23.875800" in map_body
++    assert "Nearest place: Gazipur, Dhaka Division, Bangladesh" in map_body
++    assert "Selected map layer: Terrain" in map_body
++    assert "Change detection: Not processed" in section(data, "workflow")["body"]
++    assert data["warnings"] == []
++    assert requests[0].url.params["lat"] == "23.8758"
++    assert requests[0].headers["user-agent"]
++
++
++def test_text_version_matches_the_sections(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post("/api/reports", json=body()).json()
++
++    text = data["text"]
++    assert text.startswith("GEOGUARD | EARTH INTELLIGENCE\nTest report\nGenerated: ")
++    assert text.endswith("END OF REPORT")
++    for s in data["sections"]:
++        assert f"{s['title'].upper()}\n{s['body']}" in text
++
++
++def test_workflow_never_claims_models_ran(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    workflow = section(client.post("/api/reports", json=body()).json(), "workflow")["body"]
++
++    assert "Flood assessment: Not processed" in workflow
++    assert "Satellite analysis: Not processed" in workflow
++
++
++def test_sections_can_be_switched_off(client, fake_nominatim):
++    requests = fake_nominatim(nominatim_ok)
++
++    data = client.post(
++        "/api/reports",
++        json=body(include_map=False, include_limitations=False, include_summary=False),
++    ).json()
++
++    assert [s["id"] for s in data["sections"]] == ["workflow"]
++    assert data["place_name"] is None
++    assert requests == []  # no place lookup when the map section is off
++
++
++def test_report_with_no_sections_is_refused(client):
++    response = client.post(
++        "/api/reports",
++        json=body(
++            include_map=False,
++            include_workflow=False,
++            include_limitations=False,
++            include_summary=False,
++        ),
++    )
++
++    assert response.status_code == 422
++    assert "at least one section" in response.json()["error"]
++
++
++def test_change_detection_results_are_included_exactly(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post("/api/reports", json=body(change_detection=CHANGE)).json()
++
++    assert "Change detection: Completed" in section(data, "workflow")["body"]
++    change = section(data, "change_detection")["body"]
++    assert "Changed area: 6.25% of the compared image (Moderate change)" in change
++    assert "Pixels that differ: 62,500 of 1,000,000" in change
++    assert "Image dates: 2023-01-01 to 2024-01-01 (365 days apart)" in change
++    assert "Image alignment: Good, score 0.91" in change
++    assert "Warning: Images have different resolutions." in change
++
++
++def test_change_section_is_left_out_with_the_workflow_section(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post(
++        "/api/reports", json=body(change_detection=CHANGE, include_workflow=False)
++    ).json()
++
++    assert section(data, "change_detection") is None
++
++
++def test_place_lookup_failure_does_not_stop_the_report(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(503))
++
++    response = client.post("/api/reports", json=body())
++
++    assert response.status_code == 200
++    data = response.json()
++    assert data["place_name"] is None
++    assert "Nearest place: Not available" in section(data, "map")["body"]
++    assert any("place name" in w for w in data["warnings"])
++
++
++def test_place_with_no_name_is_not_an_error(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(200, json={"error": "Unable to geocode"}))
++
++    data = client.post("/api/reports", json=body(location={"lat": 0, "lon": -30})).json()
++
++    assert data["place_name"] is None
++    assert data["warnings"] == []
++
++
++def test_place_lookups_are_cached(client, fake_nominatim):
++    requests = fake_nominatim(nominatim_ok)
++
++    client.post("/api/reports", json=body())
++    client.post("/api/reports", json=body())
++
++    assert len(requests) == 1
++
++
++# ------------------------------------------------------------ validation
++@pytest.mark.parametrize(
++    "patch, field",
++    [
++        ({"location": {"lat": 91, "lon": 0}}, "lat"),
++        ({"location": {"lat": 0, "lon": 181}}, "lon"),
++        ({"location": {"lat": 0}}, "lon"),
++        ({"layer": "moon"}, "layer"),
++        ({"title": "x" * 121}, "title"),
++        ({"title": "   "}, "title"),
++        ({"change_detection": {**CHANGE, "changed_percent": 140}}, "changed_percent"),
++        ({"change_detection": {**CHANGE, "sensitivity": "extreme"}}, "sensitivity"),
++        ({"change_detection": {**CHANGE, "after_date": "01/02/2024"}}, "after_date"),
++        ({"surprise": 1}, "surprise"),
++    ],
++)
++def test_bad_input_is_rejected_in_the_standard_error_shape(client, patch, field):
++    response = client.post("/api/reports", json=body(**patch))
++
++    assert response.status_code == 422
++    assert f"Invalid '{field}'" in response.json()["error"]
++
++
++def test_title_is_tidied_to_one_line(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post("/api/reports", json=body(title="  My\n\n  report  ")).json()
++
++    assert data["title"] == "My report"
++    assert "\nMy report\n" in data["text"]
++
++
++
++# ------------------------------------------------------------ summary and next steps (no AI)
++def test_summary_without_a_comparison(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post("/api/reports", json=body()).json()
++
++    summary = section(data, "summary")["body"]
++    assert "monitoring point at 23.8758, 90.4065 (near Gazipur, Dhaka Division, Bangladesh)" in summary
++    assert "Terrain map layer" in summary
++    assert "No image comparison (change detection) was run" in summary
++    assert "makes no statement about flood risk or land cover" in summary
++    assert "fixed rules" in summary
++
++
++def test_summary_quotes_the_real_comparison_numbers(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    summary = section(
++        client.post("/api/reports", json=body(change_detection=CHANGE)).json(), "summary"
++    )["body"]
++
++    assert "dated 2023-01-01 and 2024-01-01 (365 days apart)" in summary
++    assert "medium sensitivity" in summary
++    assert "6.25% of the compared image differs" in summary
++    assert '"moderate change"' in summary
++    assert "1 warning," in summary or "1 warning, listed" in summary
++    assert "not what changed or why" in summary
++    assert "treated with extra caution" not in summary  # alignment was Good
++
++
++def test_summary_warns_when_images_did_not_line_up(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post(
++        "/api/reports",
++        json=body(change_detection={**CHANGE, "alignment_label": "Poor", "alignment_score": 0.05, "warnings": []}),
++    ).json()
++
++    assert "lined up poorly" in section(data, "summary")["body"]
++    assert "same zoom and orientation" in section(data, "next_steps")["body"]
++
++
++def test_next_steps_follow_the_situation(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    none = section(client.post("/api/reports", json=body()).json(), "next_steps")["body"]
++    big = section(
++        client.post(
++            "/api/reports",
++            json=body(change_detection={**CHANGE, "change_level_label": "Major change", "warnings": []}),
++        ).json(),
++        "next_steps",
++    )["body"]
++    calm = section(
++        client.post(
++            "/api/reports",
++            json=body(change_detection={**CHANGE, "change_level_label": "Minimal change", "warnings": []}),
++        ).json(),
++        "next_steps",
++    )["body"]
++
++    assert "Upload two images" in none
++    assert "Look at the highlighted areas" in big
++    assert "Look at the highlighted areas" not in calm
++    for text in (none, big, calm):
++        assert "once the GeoGuard models are connected" in text
++
++
++def test_summary_can_be_switched_off(client, fake_nominatim):
++    fake_nominatim(nominatim_ok)
++
++    data = client.post("/api/reports", json=body(include_summary=False)).json()
++
++    assert [s["id"] for s in data["sections"]] == ["map", "workflow", "limitations"]
++
++
++def test_report_works_with_no_internet_at_all(client, fake_nominatim):
++    def offline(request):
++        raise httpx.ConnectError("offline")
++
++    fake_nominatim(offline)
++
++    response = client.post("/api/reports", json=body(change_detection=CHANGE))
++
++    assert response.status_code == 200
++    assert section(response.json(), "summary") is not None
++
+-- 
+2.43.0
+
