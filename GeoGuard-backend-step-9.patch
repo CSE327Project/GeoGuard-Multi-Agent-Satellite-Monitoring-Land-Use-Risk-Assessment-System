@@ -1,0 +1,1457 @@
+From 96cc6578d5dafac92c76c9fa4251b77734cbedf4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 07:32:09 +0600
+Subject: [PATCH] Add Google sign-in backend (OpenID Connect, PKCE), SQLite
+ users, login-required features
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ backend/.env.example         |  22 ++
+ backend/.gitignore           |   2 +
+ backend/app/config.py        |  63 ++++
+ backend/app/db.py            |  77 +++++
+ backend/app/dependencies.py  |  39 +++
+ backend/app/main.py          |  27 +-
+ backend/app/models/auth.py   |  17 +
+ backend/app/routes/auth.py   | 115 +++++++
+ backend/app/services/auth.py | 290 +++++++++++++++++
+ backend/requirements.txt     |   4 +
+ backend/tests/conftest.py    |  39 ++-
+ backend/tests/test_auth.py   | 597 +++++++++++++++++++++++++++++++++++
+ 12 files changed, 1284 insertions(+), 8 deletions(-)
+ create mode 100644 backend/app/db.py
+ create mode 100644 backend/app/dependencies.py
+ create mode 100644 backend/app/models/auth.py
+ create mode 100644 backend/app/routes/auth.py
+ create mode 100644 backend/app/services/auth.py
+ create mode 100644 backend/tests/test_auth.py
+
+diff --git a/backend/.env.example b/backend/.env.example
+index a7d3c33..4e1a9d2 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -10,3 +10,25 @@ LLM_API_KEY=
+ # Nominatim asks apps to identify themselves. Put your project name and an
+ # email address, e.g. GeoGuard-CSE327/1.0 (yourname@example.com)
+ GEOCODER_USER_AGENT=GeoGuard-CSE327-StudentProject/1.0
++
++# --- Sign in with Google ----------------------------------------------------
++# 1. Google Cloud Console -> APIs & Services -> OAuth consent screen:
++#    choose "External", keep it in "Testing" and add your Gmail address (and your
++#    teammates') under "Test users".
++# 2. Credentials -> Create credentials -> OAuth client ID -> "Web application".
++#    Under "Authorized redirect URIs" add exactly the GOOGLE_REDIRECT_URI below.
++# 3. Paste the client ID and secret here. Keep this file private - never commit
++#    it and never paste the secret into chat, screenshots or the frontend.
++GOOGLE_CLIENT_ID=
++GOOGLE_CLIENT_SECRET=
++GOOGLE_REDIRECT_URI=http://localhost:8000/api/auth/google/callback
++# Signs the GeoGuard login cookie. Make one with:
++#   python -c "import secrets; print(secrets.token_urlsafe(48))"
++SESSION_SECRET=
++# Hours a sign-in lasts.
++SESSION_TTL_HOURS=8
++# true (default): change detection, reports and map image download need a signed-in user.
++AUTH_REQUIRED=true
++# Optional guest list (comma-separated). Leave empty to allow any Google account.
++ALLOWED_EMAILS=
++ALLOWED_EMAIL_DOMAINS=
+diff --git a/backend/.gitignore b/backend/.gitignore
+index b863041..a552e43 100644
+--- a/backend/.gitignore
++++ b/backend/.gitignore
+@@ -2,3 +2,5 @@ venv/
+ __pycache__/
+ .env
+ .pytest_cache/
++data/
++*.db
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 106dbc5..d6f65b7 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -1,4 +1,7 @@
+ import os
++import secrets
++from pathlib import Path
++
+ from dotenv import load_dotenv
+ 
+ load_dotenv()
+@@ -68,3 +71,63 @@ CHANGE_WORKING_SIDE = int(os.getenv("CHANGE_WORKING_SIDE", "1024"))
+ NOMINATIM_REVERSE_URL = os.getenv(
+     "NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse"
+ )
++
++
++# ---------------------------------------------------------------------------
++# Google sign-in (federated identity)
++# ---------------------------------------------------------------------------
++# Create these in Google Cloud Console -> APIs & Services -> Credentials
++# ("OAuth client ID", type "Web application") and keep them ONLY in .env.
++GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
++GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
++# Must be listed under "Authorized redirect URIs" for the client in Google Cloud.
++GOOGLE_REDIRECT_URI = os.getenv(
++    "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/auth/google/callback"
++).strip()
++# Google's real addresses. (Overridable only so automated tests can point them at
++# a fake Google - leave these alone.)
++GOOGLE_AUTH_URL = os.getenv("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth")
++GOOGLE_TOKEN_URL = os.getenv("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")
++GOOGLE_JWKS_URL = os.getenv("GOOGLE_JWKS_URL", "https://www.googleapis.com/oauth2/v3/certs")
++AUTH_HTTP_TIMEOUT_SECONDS = float(os.getenv("AUTH_HTTP_TIMEOUT_SECONDS", "10"))
++
++# Signs the GeoGuard session cookie. Use a long random value in .env, e.g.
++#   python -c "import secrets; print(secrets.token_urlsafe(48))"
++# Without one, a random secret is made at startup (everyone is signed out
++# whenever the server restarts).
++SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or secrets.token_urlsafe(48)
++SESSION_TTL_HOURS = float(os.getenv("SESSION_TTL_HOURS", "8"))
++
++
++def _flag(name: str, default: bool) -> bool:
++    value = os.getenv(name)
++    if value is None or not value.strip():
++        return default
++    return value.strip().lower() in ("1", "true", "yes", "on")
++
++
++# "Secure" cookies only travel over https, so they are switched on automatically
++# when the redirect address is https (i.e. in a real deployment).
++COOKIE_SECURE = _flag("COOKIE_SECURE", GOOGLE_REDIRECT_URI.startswith("https://"))
++# "lax" works when the frontend and backend share a site (localhost + localhost).
++# Use "none" (needs https) only if they are on different sites.
++COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
++
++# Features that need a signed-in user (change detection, reports, map image
++# download). Set AUTH_REQUIRED=false in .env to switch the lock off while developing.
++AUTH_REQUIRED = _flag("AUTH_REQUIRED", True)
++
++# Optional guest list. Leave both empty to let any Google account sign in.
++ALLOWED_EMAILS = {
++    e.strip().lower() for e in os.getenv("ALLOWED_EMAILS", "").split(",") if e.strip()
++}
++ALLOWED_EMAIL_DOMAINS = {
++    d.strip().lower().lstrip("@")
++    for d in os.getenv("ALLOWED_EMAIL_DOMAINS", "").split(",")
++    if d.strip()
++}
++
++# Small SQLite file with the people who have signed in.
++AUTH_DB_PATH = os.getenv(
++    "AUTH_DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "geoguard.db")
++)
+diff --git a/backend/app/db.py b/backend/app/db.py
+new file mode 100644
+index 0000000..7474479
+--- /dev/null
++++ b/backend/app/db.py
+@@ -0,0 +1,77 @@
++"""The tiny SQLite database that remembers who has signed in."""
++
++import sqlite3
++from datetime import datetime, timezone
++from pathlib import Path
++
++from app import config
++
++
++def _connect() -> sqlite3.Connection:
++    path = Path(config.AUTH_DB_PATH)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    connection = sqlite3.connect(path)
++    connection.row_factory = sqlite3.Row
++    return connection
++
++
++def _now() -> str:
++    return datetime.now(timezone.utc).isoformat(timespec="seconds")
++
++
++def init_db() -> None:
++    connection = _connect()
++    try:
++        with connection:
++            connection.execute(
++                """
++                CREATE TABLE IF NOT EXISTS users (
++                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
++                    google_sub    TEXT NOT NULL UNIQUE,
++                    email         TEXT NOT NULL,
++                    name          TEXT NOT NULL,
++                    picture       TEXT,
++                    created_at    TEXT NOT NULL,
++                    last_login_at TEXT NOT NULL
++                )
++                """
++            )
++    finally:
++        connection.close()
++
++
++def upsert_user(google_sub: str, email: str, name: str, picture: str | None) -> dict:
++    """Create the user on first sign-in, refresh their details on later ones."""
++    now = _now()
++    connection = _connect()
++    try:
++        with connection:
++            connection.execute(
++                """
++                INSERT INTO users (google_sub, email, name, picture, created_at, last_login_at)
++                VALUES (?, ?, ?, ?, ?, ?)
++                ON CONFLICT(google_sub) DO UPDATE SET
++                    email = excluded.email,
++                    name = excluded.name,
++                    picture = excluded.picture,
++                    last_login_at = excluded.last_login_at
++                """,
++                (google_sub, email, name, picture, now, now),
++            )
++        row = connection.execute(
++            "SELECT * FROM users WHERE google_sub = ?", (google_sub,)
++        ).fetchone()
++        return dict(row)
++    finally:
++        connection.close()
++
++
++def get_user(user_id: int) -> dict | None:
++    connection = _connect()
++    try:
++        row = connection.execute(
++            "SELECT * FROM users WHERE id = ?", (user_id,)
++        ).fetchone()
++        return dict(row) if row else None
++    finally:
++        connection.close()
+diff --git a/backend/app/dependencies.py b/backend/app/dependencies.py
+new file mode 100644
+index 0000000..6cb2076
+--- /dev/null
++++ b/backend/app/dependencies.py
+@@ -0,0 +1,39 @@
++from fastapi import Request
++
++from app import config
++from app.errors import ApiError
++from app.services import auth
++
++UNSAFE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
++
++
++def check_origin(request: Request) -> None:
++    """Refuse state-changing requests that a web page on another site sent.
++
++    Browsers always say which page a request came from (the Origin header). Only
++    GeoGuard's own frontends (the CORS list) and the API's own address, e.g. the
++    /docs page, are accepted. Requests with no Origin (curl, scripts) are not
++    browser page requests, so they carry no cookie-riding risk."""
++    origin = request.headers.get("origin")
++    if origin is None:
++        return
++    own = f"{request.url.scheme}://{request.headers.get('host', '')}"
++    if origin not in set(config.CORS_ORIGINS) and origin != own:
++        raise ApiError("This request came from an address GeoGuard does not trust.", 403)
++
++
++def current_user(request: Request) -> dict | None:
++    """The signed-in user, or None."""
++    return auth.user_from_session(request.cookies.get(auth.SESSION_COOKIE))
++
++
++def require_user(request: Request) -> dict | None:
++    """Dependency for features that need a signed-in user."""
++    if not config.AUTH_REQUIRED:
++        return None
++    if request.method in UNSAFE_METHODS:
++        check_origin(request)
++    user = current_user(request)
++    if user is None:
++        raise ApiError("Please sign in with Google to use this feature.", 401)
++    return user
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 9957693..6ce6959 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -1,4 +1,6 @@
+-from fastapi import FastAPI
++from contextlib import asynccontextmanager
++
++from fastapi import Depends, FastAPI
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.middleware.cors import CORSMiddleware
+ 
+@@ -8,13 +10,22 @@ from app.errors import (
+     api_error_handler,
+     validation_error_handler,
+ )
+-from app.routes import change_detection, health, imagery, reports, search
++from app import db
++from app.dependencies import require_user
++from app.routes import auth, change_detection, health, imagery, reports, search
++
++@asynccontextmanager
++async def lifespan(app: FastAPI):
++    db.init_db()
++    yield
+ 
+-app = FastAPI(title="GeoGuard API")
++
++app = FastAPI(title="GeoGuard API", lifespan=lifespan)
+ 
+ app.add_middleware(
+     CORSMiddleware,
+     allow_origins=CORS_ORIGINS,
++    allow_credentials=True,  # the login cookie has to travel with API calls
+     allow_methods=["*"],
+     allow_headers=["*"],
+ )
+@@ -24,6 +35,10 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
+ 
+ app.include_router(health.router)
+ app.include_router(search.router)
+-app.include_router(imagery.router)
+-app.include_router(change_detection.router)
+-app.include_router(reports.router)
++app.include_router(auth.router)
++
++# These features need a signed-in user (see AUTH_REQUIRED in .env).
++login_required = [Depends(require_user)]
++app.include_router(imagery.router, dependencies=login_required)
++app.include_router(change_detection.router, dependencies=login_required)
++app.include_router(reports.router, dependencies=login_required)
+diff --git a/backend/app/models/auth.py b/backend/app/models/auth.py
+new file mode 100644
+index 0000000..903f3e5
+--- /dev/null
++++ b/backend/app/models/auth.py
+@@ -0,0 +1,17 @@
++from pydantic import BaseModel
++
++
++class UserOut(BaseModel):
++    id: int
++    email: str
++    name: str
++    picture: str | None = None
++
++
++class MeResponse(BaseModel):
++    # Is Google sign-in set up on this server (client ID, secret, ...)?
++    configured: bool
++    # Do change detection, reports and map image download need a sign-in?
++    auth_required: bool
++    authenticated: bool
++    user: UserOut | None = None
+diff --git a/backend/app/routes/auth.py b/backend/app/routes/auth.py
+new file mode 100644
+index 0000000..e4d01d5
+--- /dev/null
++++ b/backend/app/routes/auth.py
+@@ -0,0 +1,115 @@
++import hmac
++from urllib.parse import urlencode, urlsplit
++
++from fastapi import APIRouter, Request
++from fastapi.responses import JSONResponse, RedirectResponse
++
++from app import config
++from app.dependencies import check_origin, current_user
++from app.models.auth import MeResponse, UserOut
++from app.services import auth
++
++router = APIRouter(prefix="/api/auth", tags=["auth"])
++
++
++def safe_return_to(value: str | None, own_origin: str | None = None) -> str:
++    """Where to send the browser after sign-in. Only GeoGuard's own frontends (and
++    the API's own address, e.g. its /docs page) are accepted, so the login link
++    can't be abused to bounce people to another site."""
++    allowed = set(config.CORS_ORIGINS)
++    if own_origin:
++        allowed.add(own_origin)
++    if value:
++        parts = urlsplit(value)
++        origin = f"{parts.scheme}://{parts.netloc}"
++        if parts.scheme in ("http", "https") and origin in allowed:
++            return origin + (parts.path or "/")
++    return config.FRONTEND_ORIGIN.rstrip("/") + "/"
++
++
++def _own_origin(request: Request) -> str:
++    return f"{request.url.scheme}://{request.headers.get('host', '')}"
++
++
++def _back_with_error(return_to: str, code: str, clear_pending: bool = True) -> RedirectResponse:
++    response = RedirectResponse(f"{return_to}?{urlencode({'auth_error': code})}", status_code=303)
++    if clear_pending:
++        response.delete_cookie(auth.OAUTH_COOKIE, path=auth.OAUTH_COOKIE_PATH)
++    return response
++
++
++@router.get("/google/login", include_in_schema=True)
++def google_login(request: Request, return_to: str | None = None):
++    """Send the browser to Google's sign-in page."""
++    target = safe_return_to(return_to, _own_origin(request))
++    if not auth.is_configured():
++        return _back_with_error(target, "not_configured", clear_pending=False)
++
++    google_url, pending_cookie = auth.start_login(target)
++    response = RedirectResponse(google_url, status_code=303)
++    response.set_cookie(
++        auth.OAUTH_COOKIE,
++        pending_cookie,
++        max_age=auth.PENDING_LOGIN_SECONDS,
++        httponly=True,
++        secure=config.COOKIE_SECURE,
++        samesite="lax",  # Google sends the browser back with a normal link click
++        path=auth.OAUTH_COOKIE_PATH,
++    )
++    return response
++
++
++@router.get("/google/callback")
++async def google_callback(
++    request: Request,
++    code: str | None = None,
++    state: str | None = None,
++    error: str | None = None,
++):
++    """Google sends the browser back here after sign-in."""
++    pending = auth.read_pending_login(request.cookies.get(auth.OAUTH_COOKIE))
++    if pending is None:
++        # Expired, tampered with, or this page was opened without starting a login.
++        return _back_with_error(safe_return_to(None), "invalid_state")
++    if error:
++        return _back_with_error(pending.return_to, "cancelled")
++    if not code or not state or not hmac.compare_digest(state, pending.state):
++        return _back_with_error(pending.return_to, "invalid_state")
++
++    try:
++        user = await auth.complete_login(code, pending)
++    except auth.AuthFlowError as problem:
++        return _back_with_error(pending.return_to, problem.code)
++
++    response = RedirectResponse(pending.return_to, status_code=303)
++    response.delete_cookie(auth.OAUTH_COOKIE, path=auth.OAUTH_COOKIE_PATH)
++    response.set_cookie(
++        auth.SESSION_COOKIE,
++        auth.make_session_token(user["id"]),
++        max_age=int(config.SESSION_TTL_HOURS * 3600),
++        httponly=True,
++        secure=config.COOKIE_SECURE,
++        samesite=config.COOKIE_SAMESITE,
++        path="/",
++    )
++    return response
++
++
++@router.get("/me", response_model=MeResponse)
++def me(request: Request):
++    """Who is signed in? (Always answers 200, so the page can simply ask.)"""
++    user = current_user(request)
++    return MeResponse(
++        configured=auth.is_configured(),
++        auth_required=config.AUTH_REQUIRED,
++        authenticated=user is not None,
++        user=UserOut(**user) if user else None,
++    )
++
++
++@router.post("/logout")
++def logout(request: Request):
++    check_origin(request)
++    response = JSONResponse({"ok": True})
++    response.delete_cookie(auth.SESSION_COOKIE, path="/")
++    return response
+diff --git a/backend/app/services/auth.py b/backend/app/services/auth.py
+new file mode 100644
+index 0000000..286a902
+--- /dev/null
++++ b/backend/app/services/auth.py
+@@ -0,0 +1,290 @@
++"""Sign in with Google (OpenID Connect, authorization-code flow with PKCE).
++
++How it fits together:
++  1. start_login()    - builds the Google address to send the browser to, plus a
++                        short-lived signed "pending login" cookie holding the
++                        state, nonce and PKCE verifier.
++  2. complete_login() - back from Google with a one-time code: swaps it for an
++                        ID token (using the client secret, server-side only),
++                        verifies the token, applies the guest list and stores
++                        the user.
++  3. make_session_token() / user_from_session() - GeoGuard's own login cookie.
++
++Nothing from Google is trusted until its signature, issuer, audience, expiry and
++nonce have been checked."""
++
++import base64
++import hashlib
++import hmac
++import json
++import secrets
++import time
++from dataclasses import dataclass
++from urllib.parse import urlencode
++
++import httpx
++import jwt
++
++from app import config, db
++
++SESSION_COOKIE = "geoguard_session"
++OAUTH_COOKIE = "geoguard_oauth"
++OAUTH_COOKIE_PATH = "/api/auth/google"
++PENDING_LOGIN_SECONDS = 600
++VALID_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
++JWKS_MAX_AGE_SECONDS = 3600
++JWKS_MIN_REFETCH_SECONDS = 60
++
++# Tests replace this with an httpx.MockTransport so Google is never contacted.
++_transport: httpx.AsyncBaseTransport | None = None
++
++_jwks_keys: dict[str, object] = {}
++_jwks_fetched_at = 0.0
++
++
++class AuthFlowError(Exception):
++    """A sign-in problem. `code` is a short word the frontend turns into a message."""
++
++    def __init__(self, code: str):
++        super().__init__(code)
++        self.code = code
++
++
++@dataclass
++class PendingLogin:
++    state: str
++    nonce: str
++    verifier: str
++    return_to: str
++
++
++def clear_caches() -> None:
++    global _jwks_fetched_at
++    _jwks_keys.clear()
++    _jwks_fetched_at = 0.0
++
++
++def is_configured() -> bool:
++    return bool(config.GOOGLE_CLIENT_ID and config.GOOGLE_CLIENT_SECRET)
++
++
++# --------------------------------------------------------------- signed cookies
++def _sign(payload: dict, ttl_seconds: float, kind: str) -> str:
++    now = int(time.time())
++    claims = {**payload, "typ": kind, "iat": now, "exp": now + int(ttl_seconds)}
++    return jwt.encode(claims, config.SESSION_SECRET, algorithm="HS256")
++
++
++def _unsign(token: str | None, kind: str) -> dict | None:
++    if not token:
++        return None
++    try:
++        claims = jwt.decode(
++            token,
++            config.SESSION_SECRET,
++            algorithms=["HS256"],
++            options={"require": ["exp", "iat", "typ"]},
++        )
++    except jwt.PyJWTError:
++        return None
++    return claims if claims.get("typ") == kind else None
++
++
++def make_session_token(user_id: int) -> str:
++    return _sign({"sub": str(user_id)}, config.SESSION_TTL_HOURS * 3600, "session")
++
++
++def user_from_session(token: str | None) -> dict | None:
++    claims = _unsign(token, "session")
++    if claims is None:
++        return None
++    try:
++        user_id = int(claims["sub"])
++    except (KeyError, ValueError):
++        return None
++    # Looked up every time, so a user removed from the database is signed out.
++    return db.get_user(user_id)
++
++
++def read_pending_login(token: str | None) -> PendingLogin | None:
++    claims = _unsign(token, "oauth")
++    if claims is None:
++        return None
++    try:
++        return PendingLogin(
++            state=claims["state"],
++            nonce=claims["nonce"],
++            verifier=claims["verifier"],
++            return_to=claims["return_to"],
++        )
++    except KeyError:
++        return None
++
++
++# ------------------------------------------------------------------- step 1
++def _pkce_challenge(verifier: str) -> str:
++    digest = hashlib.sha256(verifier.encode("ascii")).digest()
++    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
++
++
++def start_login(return_to: str) -> tuple[str, str]:
++    """Return (google_url, pending_login_cookie_value)."""
++    pending = PendingLogin(
++        state=secrets.token_urlsafe(32),
++        nonce=secrets.token_urlsafe(32),
++        verifier=secrets.token_urlsafe(64),
++        return_to=return_to,
++    )
++    query = urlencode(
++        {
++            "client_id": config.GOOGLE_CLIENT_ID,
++            "redirect_uri": config.GOOGLE_REDIRECT_URI,
++            "response_type": "code",
++            "scope": "openid email profile",
++            "state": pending.state,
++            "nonce": pending.nonce,
++            "code_challenge": _pkce_challenge(pending.verifier),
++            "code_challenge_method": "S256",
++            "prompt": "select_account",
++        }
++    )
++    cookie = _sign(
++        {
++            "state": pending.state,
++            "nonce": pending.nonce,
++            "verifier": pending.verifier,
++            "return_to": pending.return_to,
++        },
++        PENDING_LOGIN_SECONDS,
++        "oauth",
++    )
++    return f"{config.GOOGLE_AUTH_URL}?{query}", cookie
++
++
++# ------------------------------------------------------------------- step 2
++async def _exchange_code(code: str, verifier: str) -> str:
++    try:
++        async with httpx.AsyncClient(
++            timeout=config.AUTH_HTTP_TIMEOUT_SECONDS, transport=_transport
++        ) as client:
++            response = await client.post(
++                config.GOOGLE_TOKEN_URL,
++                data={
++                    "code": code,
++                    "client_id": config.GOOGLE_CLIENT_ID,
++                    "client_secret": config.GOOGLE_CLIENT_SECRET,
++                    "redirect_uri": config.GOOGLE_REDIRECT_URI,
++                    "grant_type": "authorization_code",
++                    "code_verifier": verifier,
++                },
++            )
++    except httpx.HTTPError:
++        raise AuthFlowError("token_exchange_failed")
++    if response.status_code != 200:
++        raise AuthFlowError("token_exchange_failed")
++    try:
++        id_token = response.json()["id_token"]
++    except (ValueError, KeyError, TypeError):
++        raise AuthFlowError("token_exchange_failed")
++    if not isinstance(id_token, str):
++        raise AuthFlowError("token_exchange_failed")
++    return id_token
++
++
++async def _fetch_jwks() -> None:
++    global _jwks_fetched_at
++    try:
++        async with httpx.AsyncClient(
++            timeout=config.AUTH_HTTP_TIMEOUT_SECONDS, transport=_transport
++        ) as client:
++            response = await client.get(config.GOOGLE_JWKS_URL)
++        response.raise_for_status()
++        keys = response.json()["keys"]
++    except (httpx.HTTPError, ValueError, KeyError, TypeError):
++        raise AuthFlowError("invalid_token")
++    fresh: dict[str, object] = {}
++    for jwk in keys:
++        try:
++            if jwk.get("kty") == "RSA" and jwk.get("kid"):
++                fresh[jwk["kid"]] = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
++        except (ValueError, jwt.PyJWTError, AttributeError):
++            continue
++    _jwks_keys.clear()
++    _jwks_keys.update(fresh)
++    _jwks_fetched_at = time.monotonic()
++
++
++async def _signing_key(kid: str):
++    age = time.monotonic() - _jwks_fetched_at
++    if kid in _jwks_keys and age < JWKS_MAX_AGE_SECONDS:
++        return _jwks_keys[kid]
++    # Unknown key or old list: refresh Google's keys (but not more than once a minute).
++    if not _jwks_keys or age >= JWKS_MIN_REFETCH_SECONDS:
++        await _fetch_jwks()
++    key = _jwks_keys.get(kid)
++    if key is None:
++        raise AuthFlowError("invalid_token")
++    return key
++
++
++async def verify_id_token(id_token: str, nonce: str) -> dict:
++    try:
++        header = jwt.get_unverified_header(id_token)
++    except jwt.PyJWTError:
++        raise AuthFlowError("invalid_token")
++    if header.get("alg") != "RS256" or not header.get("kid"):
++        raise AuthFlowError("invalid_token")
++
++    key = await _signing_key(header["kid"])
++    try:
++        claims = jwt.decode(
++            id_token,
++            key,
++            algorithms=["RS256"],
++            audience=config.GOOGLE_CLIENT_ID,
++            leeway=30,
++            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
++        )
++    except jwt.PyJWTError:
++        raise AuthFlowError("invalid_token")
++
++    if claims.get("iss") not in VALID_ISSUERS:
++        raise AuthFlowError("invalid_token")
++    token_nonce = claims.get("nonce")
++    if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, nonce):
++        raise AuthFlowError("invalid_token")
++
++    email = claims.get("email")
++    if not isinstance(email, str) or not email:
++        raise AuthFlowError("invalid_token")
++    if claims.get("email_verified") not in (True, "true"):
++        raise AuthFlowError("email_not_verified")
++    return claims
++
++
++def is_allowed(email: str) -> bool:
++    emails, domains = config.ALLOWED_EMAILS, config.ALLOWED_EMAIL_DOMAINS
++    if not emails and not domains:
++        return True
++    email = email.lower()
++    _, at, domain = email.rpartition("@")
++    if not at:
++        return False
++    return email in emails or domain in domains
++
++
++async def complete_login(code: str, pending: PendingLogin) -> dict:
++    """Finish a sign-in. Returns the stored user or raises AuthFlowError."""
++    id_token = await _exchange_code(code, pending.verifier)
++    claims = await verify_id_token(id_token, pending.nonce)
++    email = claims["email"]
++    if not is_allowed(email):
++        raise AuthFlowError("not_allowed")
++    name = claims.get("name")
++    picture = claims.get("picture")
++    return db.upsert_user(
++        google_sub=str(claims["sub"]),
++        email=email,
++        name=name if isinstance(name, str) and name.strip() else email,
++        picture=picture if isinstance(picture, str) and picture.startswith("https://") else None,
++    )
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 6c0e953..04208d3 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -2,7 +2,9 @@ annotated-doc==0.0.7
+ annotated-types==0.8.0
+ anyio==4.16.0
+ certifi==2026.11.20
++cffi==2.1.1
+ click==8.5.1
++cryptography==51.0.1
+ fastapi==0.141.1
+ h11==0.16.0
+ httpcore==1.0.9
+@@ -11,8 +13,10 @@ httpx==0.29.0
+ idna==3.21
+ opentelemetry-api==1.46.0
+ pillow==13.0.0
++pycparser==3.12
+ pydantic==2.14.4
+ pydantic_core==2.50.5
++PyJWT==2.15.1
+ python-dotenv==1.2.4
+ python-multipart==0.0.34
+ PyYAML==6.0.4
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index d37b379..ae1814a 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -2,8 +2,9 @@ import httpx
+ import pytest
+ from fastapi.testclient import TestClient
+ 
++from app import config, db
+ from app.main import app
+-from app.services import geocoding, imagery
++from app.services import auth, geocoding, imagery
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -44,11 +45,45 @@ def isolated_geocoder(monkeypatch):
+     geocoding.clear_cache()
+ 
+ 
++TEST_CLIENT_ID = "test-client-id.apps.googleusercontent.com"
++TEST_CLIENT_SECRET = "test-client-secret-value"
++
++
++@pytest.fixture(autouse=True)
++def isolated_auth(monkeypatch, tmp_path):
++    """Every test gets its own empty user database, fake Google settings and no
++    real network. (Nothing here is a real key.)"""
++    monkeypatch.setattr(config, "AUTH_DB_PATH", str(tmp_path / "test.db"))
++    monkeypatch.setattr(config, "GOOGLE_CLIENT_ID", TEST_CLIENT_ID)
++    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRET", TEST_CLIENT_SECRET)
++    monkeypatch.setattr(config, "SESSION_SECRET", "test-session-secret-0123456789-abcdefghij")
++    monkeypatch.setattr(config, "SESSION_TTL_HOURS", 8.0)
++    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
++    monkeypatch.setattr(config, "COOKIE_SECURE", False)
++    monkeypatch.setattr(config, "ALLOWED_EMAILS", set())
++    monkeypatch.setattr(config, "ALLOWED_EMAIL_DOMAINS", set())
++    monkeypatch.setattr(auth, "_transport", None)
++    auth.clear_caches()
++    db.init_db()
++    yield
++    auth.clear_caches()
++
++
+ @pytest.fixture
+-def client():
++def anon_client():
++    """A visitor who is not signed in."""
+     return TestClient(app)
+ 
+ 
++@pytest.fixture
++def client():
++    """A signed-in user (most tests are about features, not about signing in)."""
++    user = db.upsert_user("test-sub-1", "tester@example.com", "Test User", None)
++    signed_in = TestClient(app)
++    signed_in.cookies.set(auth.SESSION_COOKIE, auth.make_session_token(user["id"]))
++    return signed_in
++
++
+ @pytest.fixture
+ def fake_nominatim(monkeypatch):
+     """Install a fake Nominatim. Returns the list of requests it received."""
+diff --git a/backend/tests/test_auth.py b/backend/tests/test_auth.py
+new file mode 100644
+index 0000000..eff25de
+--- /dev/null
++++ b/backend/tests/test_auth.py
+@@ -0,0 +1,597 @@
++import base64
++import hashlib
++import json
++import time
++from urllib.parse import parse_qs, urlsplit
++
++import httpx
++import jwt
++import pytest
++from cryptography.hazmat.primitives.asymmetric import rsa
++
++from app import config, db
++from app.services import auth
++from tests.conftest import TEST_CLIENT_ID, TEST_CLIENT_SECRET
++
++KID = "test-key-1"
++FRONTEND = "http://localhost:5173/"
++_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++_other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++
++
++def jwk_for(private_key, kid):
++    data = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
++    data.update({"kid": kid, "alg": "RS256", "use": "sig"})
++    return data
++
++
++class FakeGoogle:
++    """Stands in for Google's token and key endpoints."""
++
++    def __init__(self):
++        self.nonce = None
++        self.claims = {}
++        self.sign_with = _private_key
++        self.kid = KID
++        self.jwks = [jwk_for(_private_key, KID)]
++        self.token_status = 200
++        self.token_raises = False
++        self.jwks_status = 200
++        self.token_requests: list[dict] = []
++        self.jwks_requests = 0
++        self.raw_id_token = None
++
++    def id_token(self):
++        if self.raw_id_token is not None:
++            return self.raw_id_token
++        now = int(time.time())
++        claims = {
++            "iss": "https://accounts.google.com",
++            "aud": TEST_CLIENT_ID,
++            "sub": "google-user-1",
++            "email": "student@gmail.com",
++            "email_verified": True,
++            "name": "Sam Student",
++            "picture": "https://lh3.googleusercontent.com/a/sam",
++            "nonce": self.nonce,
++            "iat": now,
++            "exp": now + 3600,
++        }
++        claims.update(self.claims)
++        claims = {k: v for k, v in claims.items() if v is not None}
++        return jwt.encode(claims, self.sign_with, algorithm="RS256", headers={"kid": self.kid})
++
++    def handler(self, request: httpx.Request) -> httpx.Response:
++        if request.url.path == "/token":
++            if self.token_raises:
++                raise httpx.ConnectError("down")
++            self.token_requests.append({k: v[0] for k, v in parse_qs(request.content.decode()).items()})
++            if self.token_status != 200:
++                return httpx.Response(self.token_status, json={"error": "invalid_grant"})
++            return httpx.Response(200, json={"id_token": self.id_token(), "access_token": "x"})
++        if request.url.path == "/certs":
++            self.jwks_requests += 1
++            if self.jwks_status != 200:
++                return httpx.Response(self.jwks_status)
++            return httpx.Response(200, json={"keys": self.jwks})
++        return httpx.Response(404)
++
++
++@pytest.fixture
++def google(monkeypatch):
++    fake = FakeGoogle()
++    monkeypatch.setattr(config, "GOOGLE_TOKEN_URL", "https://google.test/token")
++    monkeypatch.setattr(config, "GOOGLE_JWKS_URL", "https://google.test/certs")
++    monkeypatch.setattr(auth, "_transport", httpx.MockTransport(fake.handler))
++    return fake
++
++
++def begin(c, google=None, return_to=FRONTEND):
++    """Click 'Sign in with Google'. Returns the query Google would receive."""
++    response = c.get("/api/auth/google/login", params={"return_to": return_to}, follow_redirects=False)
++    assert response.status_code == 303
++    location = urlsplit(response.headers["location"])
++    assert f"{location.scheme}://{location.netloc}{location.path}" == "https://accounts.google.com/o/oauth2/v2/auth"
++    query = {k: v[0] for k, v in parse_qs(location.query).items()}
++    if google is not None:
++        google.nonce = query["nonce"]
++    return query
++
++
++def finish(c, query, code="one-time-code", **params):
++    params = {"code": code, "state": query["state"], **params}
++    params = {k: v for k, v in params.items() if v is not None}
++    return c.get("/api/auth/google/callback", params=params, follow_redirects=False)
++
++
++def error_of(response):
++    assert response.status_code == 303
++    location = urlsplit(response.headers["location"])
++    return parse_qs(location.query).get("auth_error", [None])[0]
++
++
++def sign_in(c, google):
++    query = begin(c, google)
++    response = finish(c, query)
++    assert response.status_code == 303 and "auth_error" not in response.headers["location"]
++    return response
++
++
++# --------------------------------------------------------------- step 1: login
++def test_login_sends_the_browser_to_google_with_pkce_state_and_nonce(anon_client):
++    response = anon_client.get("/api/auth/google/login", follow_redirects=False)
++
++    query = {k: v[0] for k, v in parse_qs(urlsplit(response.headers["location"]).query).items()}
++    assert query["client_id"] == TEST_CLIENT_ID
++    assert query["redirect_uri"] == config.GOOGLE_REDIRECT_URI
++    assert query["response_type"] == "code"
++    assert query["scope"] == "openid email profile"
++    assert query["code_challenge_method"] == "S256"
++    assert len(query["state"]) >= 32 and len(query["nonce"]) >= 32
++    assert TEST_CLIENT_SECRET not in response.headers["location"]
++    cookie = response.headers["set-cookie"]
++    assert cookie.startswith("geoguard_oauth=")
++    assert "HttpOnly" in cookie and "Path=/api/auth/google" in cookie
++
++
++def test_every_login_gets_fresh_random_values(anon_client):
++    first, second = begin(anon_client), begin(anon_client)
++
++    assert first["state"] != second["state"]
++    assert first["nonce"] != second["nonce"]
++    assert first["code_challenge"] != second["code_challenge"]
++
++
++def test_login_when_google_is_not_set_up(anon_client, monkeypatch):
++    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRET", "")
++
++    response = anon_client.get("/api/auth/google/login", follow_redirects=False)
++
++    assert response.headers["location"] == f"{FRONTEND}?auth_error=not_configured"
++    assert "set-cookie" not in response.headers
++
++
++@pytest.mark.parametrize(
++    "return_to, expected",
++    [
++        ("http://localhost:5500/index.html", "http://localhost:5500/index.html"),
++        ("http://127.0.0.1:5500/index.html?x=1#top", "http://127.0.0.1:5500/index.html"),
++        ("http://testserver/docs", "http://testserver/docs"),  # the API's own address
++        ("https://evil.example/steal", FRONTEND),
++        ("//evil.example/x", FRONTEND),
++        ("javascript:alert(1)", FRONTEND),
++        ("http://localhost:5173.evil.example/", FRONTEND),
++        (None, FRONTEND),
++    ],
++)
++def test_return_address_is_limited_to_geoguard_pages(anon_client, google, return_to, expected):
++    params = {"return_to": return_to} if return_to else {}
++    login = anon_client.get("/api/auth/google/login", params=params, follow_redirects=False)
++    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
++    google.nonce = parse_qs(urlsplit(login.headers["location"]).query)["nonce"][0]
++
++    done = anon_client.get("/api/auth/google/callback", params={"code": "c", "state": state}, follow_redirects=False)
++
++    assert done.headers["location"] == expected
++
++
++# ------------------------------------------------------ step 2: coming back
++def test_full_sign_in(anon_client, google):
++    query = begin(anon_client, google)
++
++    response = finish(anon_client, query)
++
++    assert response.status_code == 303
++    assert response.headers["location"] == FRONTEND
++    cookies = response.headers.get_list("set-cookie")
++    session = next(c for c in cookies if c.startswith("geoguard_session="))
++    assert "HttpOnly" in session and "SameSite=lax" in session and "Path=/" in session
++    assert "Secure" not in session
++    assert any(c.startswith("geoguard_oauth=") and "Max-Age=0" in c for c in cookies)
++
++    me = anon_client.get("/api/auth/me").json()
++    assert me["authenticated"] is True
++    assert me["user"]["email"] == "student@gmail.com"
++    assert me["user"]["name"] == "Sam Student"
++    assert me["user"]["picture"].startswith("https://")
++    assert "google_sub" not in me["user"]
++
++
++def test_google_receives_the_secret_and_the_matching_pkce_verifier(anon_client, google):
++    query = begin(anon_client, google)
++
++    finish(anon_client, query, code="abc123")
++
++    sent = google.token_requests[0]
++    assert sent["code"] == "abc123"
++    assert sent["client_id"] == TEST_CLIENT_ID
++    assert sent["client_secret"] == TEST_CLIENT_SECRET
++    assert sent["grant_type"] == "authorization_code"
++    assert sent["redirect_uri"] == config.GOOGLE_REDIRECT_URI
++    digest = hashlib.sha256(sent["code_verifier"].encode()).digest()
++    assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == query["code_challenge"]
++
++
++def test_signing_in_again_updates_the_same_user(anon_client, google):
++    sign_in(anon_client, google)
++    google.claims = {"name": "Samantha Student"}
++    sign_in(anon_client, google)
++
++    with db._connect() as connection:
++        rows = connection.execute("SELECT name FROM users WHERE google_sub = 'google-user-1'").fetchall()
++    assert [r["name"] for r in rows] == ["Samantha Student"]
++
++
++def test_name_falls_back_to_email_and_odd_pictures_are_dropped(anon_client, google):
++    google.claims = {"name": None, "picture": "javascript:alert(1)"}
++
++    sign_in(anon_client, google)
++
++    user = anon_client.get("/api/auth/me").json()["user"]
++    assert user["name"] == "student@gmail.com"
++    assert user["picture"] is None
++
++
++def test_secure_cookie_flag_follows_the_setting(google, monkeypatch):
++    from fastapi.testclient import TestClient
++    from app.main import app
++
++    monkeypatch.setattr(config, "COOKIE_SECURE", True)
++    https_client = TestClient(app, base_url="https://testserver")  # secure cookies need https
++    query = begin(https_client, google)
++
++    response = finish(https_client, query)
++
++    assert any("Secure" in c for c in response.headers.get_list("set-cookie") if c.startswith("geoguard_session"))
++
++
++# ------------------------------------------------------------- failed logins
++def assert_signed_out(c):
++    assert c.get("/api/auth/me").json()["authenticated"] is False
++
++
++def test_wrong_state_is_refused(anon_client, google):
++    query = begin(anon_client, google)
++
++    response = finish(anon_client, query, state="not-the-right-state")
++
++    assert error_of(response) == "invalid_state"
++    assert_signed_out(anon_client)
++
++
++def test_missing_state_or_code_is_refused(anon_client, google):
++    query = begin(anon_client, google)
++    assert error_of(finish(anon_client, query, state=None)) == "invalid_state"
++    query = begin(anon_client, google)
++    assert error_of(finish(anon_client, query, code=None)) == "invalid_state"
++
++
++def test_callback_without_a_started_login_is_refused(anon_client, google):
++    response = anon_client.get("/api/auth/google/callback", params={"code": "c", "state": "s"}, follow_redirects=False)
++
++    assert error_of(response) == "invalid_state"
++    assert_signed_out(anon_client)
++
++
++def test_tampered_or_expired_pending_login_is_refused(anon_client, google, monkeypatch):
++    query = begin(anon_client, google)
++    anon_client.cookies.set(auth.OAUTH_COOKIE, "garbage.garbage.garbage", path="/api/auth/google")
++    assert error_of(finish(anon_client, query)) == "invalid_state"
++
++    monkeypatch.setattr(auth, "PENDING_LOGIN_SECONDS", -5)
++    query = begin(anon_client, google)
++    assert error_of(finish(anon_client, query)) == "invalid_state"
++
++
++def test_pending_login_cannot_be_a_session_and_vice_versa(anon_client, google):
++    user = db.upsert_user("s", "a@b.com", "A", None)
++    # a session token offered as the pending-login cookie
++    query = begin(anon_client, google)
++    anon_client.cookies.set(auth.OAUTH_COOKIE, auth.make_session_token(user["id"]), path="/api/auth/google")
++    assert error_of(finish(anon_client, query)) == "invalid_state"
++    # a pending-login cookie offered as the session cookie
++    _, pending_cookie = auth.start_login(FRONTEND)
++    anon_client.cookies.set(auth.SESSION_COOKIE, pending_cookie)
++    assert_signed_out(anon_client)
++
++
++def test_user_cancelling_at_google(anon_client, google):
++    query = begin(anon_client, google)
++
++    response = anon_client.get(
++        "/api/auth/google/callback", params={"error": "access_denied", "state": query["state"]}, follow_redirects=False
++    )
++
++    assert error_of(response) == "cancelled"
++    assert google.token_requests == []
++
++
++def test_google_refusing_the_code(anon_client, google):
++    google.token_status = 400
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "token_exchange_failed"
++    assert_signed_out(anon_client)
++
++
++def test_google_unreachable(anon_client, google):
++    google.token_raises = True
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "token_exchange_failed"
++
++
++def test_google_keys_unreachable(anon_client, google):
++    google.jwks_status = 503
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++@pytest.mark.parametrize(
++    "claims",
++    [
++        {"aud": "someone-elses-client-id"},
++        {"iss": "https://evil.example"},
++        {"exp": int(time.time()) - 3600},
++        {"nonce": "a-different-nonce"},
++        {"nonce": None},
++        {"email": None},
++        {"sub": None},
++    ],
++    ids=["wrong-audience", "wrong-issuer", "expired", "wrong-nonce", "no-nonce", "no-email", "no-subject"],
++)
++def test_bad_id_tokens_are_rejected(anon_client, google, claims):
++    google.claims = claims
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++    assert_signed_out(anon_client)
++
++
++def test_token_signed_with_someone_elses_key_is_rejected(anon_client, google):
++    google.sign_with = _other_key  # same key id, different key
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++def test_token_with_unknown_key_id_is_rejected(anon_client, google):
++    google.kid = "unknown-key"
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++def test_unsigned_token_is_rejected(anon_client, google):
++    now = int(time.time())
++    claims = {"iss": "https://accounts.google.com", "aud": TEST_CLIENT_ID, "sub": "x", "email": "a@b.com",
++              "email_verified": True, "iat": now, "exp": now + 100}
++    query = begin(anon_client, google)
++    claims["nonce"] = query["nonce"]
++    google.raw_id_token = jwt.encode(claims, None, algorithm="none", headers={"kid": KID})
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++def test_token_signed_with_the_public_key_as_a_password_is_rejected(anon_client, google):
++    """The classic 'HS256 with the public key' trick."""
++    now = int(time.time())
++    query = begin(anon_client, google)
++    claims = {"iss": "https://accounts.google.com", "aud": TEST_CLIENT_ID, "sub": "x", "email": "a@b.com",
++              "email_verified": True, "nonce": query["nonce"], "iat": now, "exp": now + 100}
++    google.raw_id_token = jwt.encode(claims, "anything", algorithm="HS256", headers={"kid": KID})
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++def test_garbage_in_place_of_a_token(anon_client, google):
++    google.raw_id_token = "not-a-token"
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "invalid_token"
++
++
++@pytest.mark.parametrize("flag", [False, "false", None])
++def test_unverified_email_is_rejected(anon_client, google, flag):
++    google.claims = {"email_verified": flag}
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "email_not_verified"
++    assert_signed_out(anon_client)
++
++
++def test_google_keys_are_cached_and_refreshed_when_google_rotates_them(anon_client, google, monkeypatch):
++    sign_in(anon_client, google)
++    sign_in(anon_client, google)
++    assert google.jwks_requests == 1  # second sign-in reused the keys
++
++    # Google starts signing with a new key
++    google.sign_with, google.kid = _other_key, "test-key-2"
++    google.jwks = [jwk_for(_other_key, "test-key-2")]
++    monkeypatch.setattr(auth, "JWKS_MIN_REFETCH_SECONDS", 0)
++    sign_in(anon_client, google)
++    assert google.jwks_requests == 2
++
++
++def test_key_refresh_is_rate_limited(anon_client, google):
++    sign_in(anon_client, google)
++    google.kid = "unknown-key"
++    for _ in range(3):
++        query = begin(anon_client, google)
++        assert error_of(finish(anon_client, query)) == "invalid_token"
++
++    assert google.jwks_requests == 1  # an attacker can't make us hammer Google
++
++
++# ----------------------------------------------------------------- guest list
++def test_guest_list_by_email(anon_client, google, monkeypatch):
++    monkeypatch.setattr(config, "ALLOWED_EMAILS", {"friend@gmail.com"})
++    query = begin(anon_client, google)
++
++    assert error_of(finish(anon_client, query)) == "not_allowed"
++    assert_signed_out(anon_client)
++
++    google.claims = {"email": "Friend@Gmail.com"}  # case does not matter
++    sign_in(anon_client, google)
++    assert anon_client.get("/api/auth/me").json()["authenticated"] is True
++
++
++def test_guest_list_by_domain(anon_client, google, monkeypatch):
++    monkeypatch.setattr(config, "ALLOWED_EMAIL_DOMAINS", {"school.edu"})
++    google.claims = {"email": "x@evil.com"}
++    query = begin(anon_client, google)
++    assert error_of(finish(anon_client, query)) == "not_allowed"
++
++    google.claims = {"email": "x@school.edu"}
++    sign_in(anon_client, google)
++
++
++def test_domain_check_cannot_be_fooled_by_lookalikes(monkeypatch):
++    monkeypatch.setattr(config, "ALLOWED_EMAIL_DOMAINS", {"school.edu"})
++
++    assert auth.is_allowed("a@school.edu")
++    assert not auth.is_allowed("a@school.edu.evil.com")
++    assert not auth.is_allowed("a@evilschool.edu")
++    assert not auth.is_allowed("school.edu")
++
++
++# ------------------------------------------------------------------- sessions
++def test_me_when_signed_out(anon_client):
++    assert anon_client.get("/api/auth/me").json() == {
++        "configured": True,
++        "auth_required": True,
++        "authenticated": False,
++        "user": None,
++    }
++
++
++def test_me_reports_when_google_is_not_set_up(anon_client, monkeypatch):
++    monkeypatch.setattr(config, "GOOGLE_CLIENT_ID", "")
++
++    assert anon_client.get("/api/auth/me").json()["configured"] is False
++
++
++def test_tampered_session_cookie_is_ignored(client):
++    token = client.cookies.get(auth.SESSION_COOKIE)
++    client.cookies.set(auth.SESSION_COOKIE, token[:-3] + ("AAA" if not token.endswith("AAA") else "BBB"))
++
++    assert client.get("/api/auth/me").json()["authenticated"] is False
++
++
++def test_session_signed_with_another_secret_is_ignored(anon_client):
++    forged = jwt.encode({"sub": "1", "typ": "session", "iat": 1, "exp": int(time.time()) + 999},
++                        "a-different-secret", algorithm="HS256")
++    anon_client.cookies.set(auth.SESSION_COOKIE, forged)
++
++    assert anon_client.get("/api/auth/me").json()["authenticated"] is False
++
++
++def test_expired_session_is_ignored(anon_client, monkeypatch):
++    user = db.upsert_user("s", "a@b.com", "A", None)
++    monkeypatch.setattr(config, "SESSION_TTL_HOURS", -1)
++    anon_client.cookies.set(auth.SESSION_COOKIE, auth.make_session_token(user["id"]))
++
++    assert anon_client.get("/api/auth/me").json()["authenticated"] is False
++
++
++def test_session_of_a_deleted_user_is_ignored(client):
++    with db._connect() as connection:
++        connection.execute("DELETE FROM users")
++
++    assert client.get("/api/auth/me").json()["authenticated"] is False
++    assert client.post("/api/reports", json={"location": {"lat": 1, "lon": 1}}).status_code == 401
++
++
++def test_logout(anon_client, google):
++    sign_in(anon_client, google)
++
++    response = anon_client.post("/api/auth/logout")
++
++    assert response.json() == {"ok": True}
++    assert 'geoguard_session=""' in response.headers["set-cookie"] or "Max-Age=0" in response.headers["set-cookie"]
++    assert_signed_out(anon_client)
++
++
++# ------------------------------------------------------ the login requirement
++PROTECTED = [
++    ("get", "/api/imagery?south=23&west=90&north=23.01&east=90.01&zoom=12", {}),
++    ("post", "/api/reports", {"json": {"location": {"lat": 1, "lon": 1}}}),
++    ("post", "/api/change-detection", {}),
++]
++
++
++@pytest.mark.parametrize("method, url, kwargs", PROTECTED, ids=["imagery", "reports", "change-detection"])
++def test_protected_features_need_a_sign_in(anon_client, method, url, kwargs):
++    response = getattr(anon_client, method)(url, **kwargs)
++
++    assert response.status_code == 401
++    assert response.json() == {"error": "Please sign in with Google to use this feature."}
++
++
++def test_open_features_do_not_need_a_sign_in(anon_client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(200, json=[]))
++
++    assert anon_client.get("/api/health").status_code == 200
++    assert anon_client.get("/api/search", params={"q": "dhaka"}).status_code == 200
++    assert anon_client.get("/api/auth/me").status_code == 200
++
++
++def test_signed_in_user_can_use_protected_features(client, fake_nominatim):
++    fake_nominatim(lambda request: httpx.Response(200, json={"display_name": "Somewhere"}))
++
++    assert client.post("/api/reports", json={"location": {"lat": 1, "lon": 1}}).status_code == 200
++
++
++def test_the_lock_can_be_switched_off_for_development(anon_client, monkeypatch, fake_nominatim):
++    monkeypatch.setattr(config, "AUTH_REQUIRED", False)
++    fake_nominatim(lambda request: httpx.Response(200, json={"display_name": "Somewhere"}))
++
++    assert anon_client.post("/api/reports", json={"location": {"lat": 1, "lon": 1}}).status_code == 200
++    assert anon_client.get("/api/auth/me").json()["auth_required"] is False
++
++
++# ----------------------------------------------------------------- CSRF / CORS
++BODY = {"location": {"lat": 1, "lon": 1}}
++
++
++def test_post_from_a_stranger_page_is_refused_even_with_the_cookie(client):
++    response = client.post("/api/reports", json=BODY, headers={"Origin": "https://evil.example"})
++
++    assert response.status_code == 403
++    assert "does not trust" in response.json()["error"]
++
++
++@pytest.mark.parametrize("origin", ["http://localhost:5173", "http://localhost:5500", "http://127.0.0.1:5500", "http://testserver"])
++def test_post_from_geoguard_pages_is_accepted(client, fake_nominatim, origin):
++    fake_nominatim(lambda request: httpx.Response(200, json={"display_name": "Somewhere"}))
++
++    assert client.post("/api/reports", json=BODY, headers={"Origin": origin}).status_code == 200
++
++
++def test_logout_from_a_stranger_page_is_refused(client):
++    assert client.post("/api/auth/logout", headers={"Origin": "https://evil.example"}).status_code == 403
++    assert client.get("/api/auth/me").json()["authenticated"] is True
++
++
++def test_cors_allows_the_cookie_for_geoguard_pages_only(client):
++    ok = client.get("/api/auth/me", headers={"Origin": "http://localhost:5173"})
++    assert ok.headers["access-control-allow-origin"] == "http://localhost:5173"
++    assert ok.headers["access-control-allow-credentials"] == "true"
++
++    stranger = client.get("/api/auth/me", headers={"Origin": "https://evil.example"})
++    assert "access-control-allow-origin" not in stranger.headers
++
++
++# -------------------------------------------------------------------- secrets
++def test_the_client_secret_never_appears_in_any_response(anon_client, google):
++    seen = []
++    query = begin(anon_client, google)
++    seen.append(str(query))
++    response = finish(anon_client, query)
++    seen += [response.headers["location"], *response.headers.get_list("set-cookie")]
++    seen.append(anon_client.get("/api/auth/me").text)
++    seen.append(anon_client.get("/openapi.json").text)
++
++    assert TEST_CLIENT_SECRET not in " ".join(seen)
++    assert config.SESSION_SECRET not in " ".join(seen)
+-- 
+2.43.0
+
