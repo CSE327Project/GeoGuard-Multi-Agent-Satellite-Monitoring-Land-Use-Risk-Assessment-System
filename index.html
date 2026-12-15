@@ -1,13 +1,470 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>frontend</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#173b2b">
+<title>GeoGuard | Satellite Land-Use Explorer</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+:root{--bg:#f3f5ef;--panel:#fff;--ink:#1c2b22;--muted:#6c7a70;--green:#24613e;--green2:#347d50;--soft:#e7f0e7;--line:#dce5db;--amber:#a56b25;--red:#a94336;--shadow:0 8px 28px rgba(27,55,37,.07)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select,textarea{font:inherit}button{cursor:pointer}
+.topbar{height:auto;background:var(--panel);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:0 28px;column-gap:18px;position:sticky;top:0;z-index:1000}.topbar>.brand,.topbar>.auth-area{padding:11px 0}
+.brand{display:flex;align-items:center;gap:11px;min-width:190px}.brand-mark{width:40px;height:40px;border-radius:13px;background:var(--soft);display:grid;place-items:center;font-size:22px}.brand strong{display:block;font-size:19px;letter-spacing:-.4px}.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:.6px;text-transform:uppercase}
+.nav{flex:1 0 100%;order:3;display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-start;border-top:1px solid var(--line);padding:7px 0}.nav button{border:0;background:transparent;color:var(--muted);padding:12px 20px;border-radius:11px;font-size:17px;font-weight:700}.nav button:hover,.nav button.active{background:var(--soft);color:var(--green)}
+main{max-width:1380px;margin:auto;padding:26px 28px 60px}.view{display:none}.view.active{display:block}
+.page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin:5px 0 22px}.eyebrow{color:var(--green2);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:1.1px}.page-head h1{font-size:29px;line-height:1.2;margin:5px 0}.page-head p{margin:5px 0 0;color:var(--muted);max-width:700px}
+.grid{display:grid;gap:17px}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:19px;box-shadow:var(--shadow);min-width:0}.card h2,.card h3{margin:0 0 12px}.card h2{font-size:17px}.card h3{font-size:15px}.muted{color:var(--muted)}.small{font-size:12px}.stat{display:flex;align-items:center;justify-content:space-between}.stat .value{font-size:28px;font-weight:750;letter-spacing:-1px;margin:7px 0 0}.stat .icon{width:42px;height:42px;display:grid;place-items:center;border-radius:13px;background:var(--soft);font-size:20px}.stat-label{font-size:12px;color:var(--muted);font-weight:650}.trend{font-size:11px;color:var(--green2);font-weight:700}
+.btn{border:1px solid var(--green);background:var(--green);color:white;padding:10px 15px;border-radius:9px;font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none}.btn:hover{background:#194c30}.btn.secondary{background:white;color:var(--green)}.btn.ghost{background:var(--soft);border-color:var(--soft);color:var(--green)}.btn.danger{background:#fff4f1;border-color:#f0d5ce;color:var(--red)}.btn:disabled{opacity:.45;cursor:not-allowed}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}label{display:block;font-size:12px;font-weight:700;color:#526258;margin:0 0 6px}input[type=text],input[type=date],select,textarea{width:100%;border:1px solid var(--line);border-radius:9px;background:#fbfcf9;color:var(--ink);padding:10px 11px;outline:none}input:focus,select:focus,textarea:focus{border-color:var(--green2);box-shadow:0 0 0 3px rgba(52,125,80,.1)}input[type=file]{max-width:100%;font-size:12px}.field{margin:12px 0}.field-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.notice{background:#f5f8f2;border:1px solid var(--line);border-left:4px solid var(--amber);padding:11px 13px;border-radius:9px;color:#5f695f;font-size:12px;margin-top:13px}.status{display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:4px 9px;background:#fff3e4;color:#95601f;font-size:11px;font-weight:750}.dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.hero{background:linear-gradient(115deg,#153c2b,#2d7148);color:#fff;border-radius:22px;padding:36px;display:grid;grid-template-columns:1.2fr .8fr;gap:22px;align-items:center;overflow:hidden;position:relative}.hero h1{font-size:clamp(30px,4vw,48px);line-height:1.08;letter-spacing:-1.5px;margin:9px 0 14px;max-width:650px}.hero p{color:#dce9df;max-width:620px}.hero .eyebrow{color:#bde0c4}.hero-art{height:225px;border-radius:18px;background:linear-gradient(135deg,rgba(255,255,255,.18),rgba(255,255,255,.03));border:1px solid rgba(255,255,255,.2);display:grid;place-items:center;font-size:90px}
+.quick-title{margin:26px 0 13px;font-size:18px}.quick{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.quick a{color:inherit;text-decoration:none}.quick .card{height:100%;transition:transform .15s,border-color .15s}.quick .card:hover{transform:translateY(-3px);border-color:#a8c7ad}.quick .qicon{font-size:23px}.quick h3{margin:8px 0 4px;font-size:14px}.quick p{margin:0;color:var(--muted);font-size:12px}
+#map{height:440px;border-radius:12px;border:1px solid var(--line);z-index:1}.map-wrap{position:relative}.map-tools{display:flex;gap:8px;margin-bottom:12px}.map-tools input{flex:1}.map-meta{display:flex;justify-content:space-between;gap:10px;margin-top:10px;font-size:12px;color:var(--muted)}
+.preview{min-height:245px;border:1px dashed #bdcbbd;border-radius:12px;background:#f6f9f4;display:grid;place-items:center;overflow:hidden;color:var(--muted);text-align:center;padding:12px}.preview img{max-width:100%;max-height:330px;object-fit:contain}.preview .placeholder{padding:24px}.result-empty{border:1px dashed var(--line);border-radius:12px;padding:25px;text-align:center;color:var(--muted);font-size:13px}.pill{display:inline-block;background:var(--soft);color:var(--green);padding:5px 10px;border-radius:99px;font-size:12px;font-weight:750}.progress{height:9px;background:#e8eee7;border-radius:99px;overflow:hidden;margin:7px 0 14px}.progress span{display:block;height:100%;background:var(--green2);width:0}
+.result-row{display:flex;justify-content:space-between;gap:12px;font-size:13px;margin:10px 0 4px}.divider{height:1px;background:var(--line);margin:15px 0}
+.split-preview{display:grid;grid-template-columns:1fr 1fr;gap:12px}.split-preview .preview{min-height:200px}.metric-table{width:100%;border-collapse:collapse;font-size:13px}.metric-table th,.metric-table td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line)}.metric-table th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+.check-list{display:grid;grid-template-columns:1fr 1fr;gap:10px}.check-list label{display:flex;align-items:center;gap:8px;margin:0;font-weight:550}.check-list input{accent-color:var(--green)}
+.report-preview{background:#fbfcf9;border:1px solid var(--line);border-radius:12px;padding:22px;min-height:250px}.report-preview h3{margin-top:0}.report-preview p{font-size:13px;color:#56645a}.empty{color:var(--muted);font-size:13px}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#1e3427;color:white;padding:11px 17px;border-radius:10px;box-shadow:var(--shadow);z-index:2000;display:none;font-size:13px}
+footer{text-align:center;color:var(--muted);font-size:11px;padding:20px}
+@media(max-width:980px){.g4{grid-template-columns:repeat(2,1fr)}.quick{grid-template-columns:repeat(2,1fr)}.hero{grid-template-columns:1fr}.hero-art{display:none}}
+@media(max-width:650px){main{padding:18px 14px 45px}.topbar{padding:0 14px}.nav{width:100%;overflow-x:auto;flex-wrap:nowrap}.nav button{white-space:nowrap}.g2,.g3,.g4,.quick,.field-row{grid-template-columns:1fr}.page-head{align-items:flex-start;flex-direction:column}.hero{padding:25px 20px}.split-preview{grid-template-columns:1fr}#map{height:350px}}
+.auth-area{display:flex;align-items:center;gap:10px;margin-left:auto}.auth-area .btn{padding:8px 13px;white-space:nowrap}.auth-pic,.auth-initial{width:34px;height:34px;border-radius:10px;object-fit:cover;flex:none}.auth-initial{background:var(--soft);color:var(--green);display:grid;place-items:center;font-weight:800}.auth-names{display:flex;flex-direction:column;line-height:1.25;max-width:190px}.auth-names strong,.auth-names small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.auth-names strong{font-size:12px}.auth-names small{font-size:11px;color:var(--muted)}
+.auth-notice{display:none;align-items:center;justify-content:space-between;gap:14px;max-width:1180px;margin:14px auto 0;padding:11px 15px;background:#fff8ec;border:1px solid #e3c48c;border-left:4px solid var(--amber);border-radius:10px;font-size:13px}
+.view.locked>*:not(.page-head):not(.lock-panel){display:none}.view:not(.locked)>.lock-panel{display:none}#dashboard.locked>.hero{display:grid}.lock-panel{max-width:520px;margin:36px auto;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px}.lock-panel h2{margin:0}.lock-panel p{margin:0;color:var(--muted);font-size:14px}.lock-panel .lock-icon{font-size:30px}
+@media(max-width:980px){.auth-names{display:none}}
+/* PAGE BACKGROUNDS */
+.page-bg{position:fixed;inset:0;z-index:-1;opacity:0;pointer-events:none;transition:opacity .45s;background:#10261b center/cover no-repeat;overflow:hidden}
+.page-bg::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(6,20,14,.55),rgba(6,20,14,.7))}
+body[data-view=dashboard] .page-bg[data-for=dashboard],body[data-view=map-explorer] .page-bg[data-for=map-explorer],body[data-view=analysis] .page-bg[data-for=analysis],body[data-view=flood] .page-bg[data-for=flood],body[data-view=change] .page-bg[data-for=change],body[data-view=reports] .page-bg[data-for=reports]{opacity:1}
+.dhaka-tiles{position:absolute;left:50%;top:50%;width:2048px;height:1280px;transform:translate(-50%,-50%) scale(1.3);display:grid;grid-template-columns:repeat(8,256px);grid-auto-rows:256px}
+.dhaka-tiles img{width:256px;height:256px;display:block}
+.page-head h1,.page-head p,.page-head .eyebrow,.quick-title,footer{color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.55)}
+.page-head .eyebrow{color:#bfe5c7}
+.hero{background:linear-gradient(115deg,rgba(21,60,43,.72),rgba(45,113,72,.55));backdrop-filter:blur(3px)}
+.bg-credit{position:fixed;left:12px;bottom:8px;z-index:-1;font-size:10.5px;color:rgba(255,255,255,.75);text-shadow:0 1px 4px #000;max-width:60vw;pointer-events:none}
+@media(max-width:650px){.nav button{font-size:15px;padding:11px 15px}.bg-credit{display:none}}#analysis-result{text-align:left}.pred-title{margin:8px 0 6px;font-size:24px}.pred-bars{display:grid;gap:7px;margin:10px 0}.pred-row{display:grid;grid-template-columns:140px 1fr 52px;gap:9px;align-items:center;font-size:12px}.pred-row b{text-align:right}.pred-track{height:9px;border-radius:6px;background:#e4ece3;overflow:hidden}.pred-track div{height:100%;background:var(--green);border-radius:6px}.pred-warn{margin:8px 0;padding-left:18px;color:var(--muted);font-size:12px;line-height:1.5}.status.off .dot{background:#c4893a}
+.mode-tabs{display:flex;gap:8px;margin:0 0 16px;flex-wrap:wrap}.mode-tabs button{border:1px solid var(--line);background:#fff;color:var(--ink);padding:10px 16px;border-radius:10px;font-size:14px;font-weight:700}.mode-tabs button.active{background:var(--green);border-color:var(--green);color:#fff}.is-hidden{display:none!important}.ai-stage{position:relative;display:inline-block;max-width:100%}.ai-stage img{display:block;max-width:100%;height:auto;border-radius:10px}.ai-stage #ai-overlay{position:absolute;left:0;top:0;width:100%;height:100%}.scene-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto;gap:12px;align-items:end}.scene-row{display:flex;gap:12px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fbfcf9;margin-top:8px}.scene-row img,.scene-thumb{width:64px;height:64px;border-radius:8px;object-fit:cover;background:var(--soft);flex:0 0 64px;display:grid;place-items:center;color:var(--muted)}.scene-row small{display:block;color:var(--muted);font-size:11px}.scene-row .scene-id{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw}@media(max-width:760px){.scene-form{grid-template-columns:1fr}}
+
+</style>
+</head>
+<body data-view="dashboard">
+<div class="page-bg" data-for="dashboard" aria-hidden="true"></div><div class="page-bg" data-for="map-explorer" aria-hidden="true"><div class="dhaka-tiles" id="dhaka-tiles"></div></div><div class="page-bg" data-for="analysis" aria-hidden="true"></div><div class="page-bg" data-for="flood" aria-hidden="true"></div><div class="page-bg" data-for="change" aria-hidden="true"></div><div class="page-bg" data-for="reports" aria-hidden="true"></div><div class="bg-credit" id="bg-credit"></div>
+<header class="topbar">
+  <div class="brand"><div class="brand-mark">🌿</div><div><strong>GeoGuard</strong><small>Satellite land-use explorer</small></div></div>
+  <div class="auth-area" id="auth-area"></div>
+  <nav class="nav" aria-label="Main navigation">
+    <button class="active" data-view="dashboard">Dashboard</button>
+    <button data-view="map-explorer">Map Explorer</button>
+    <button data-view="analysis">Satellite Analysis</button>
+    <button data-view="flood">Flood Assessment</button>
+    <button data-view="change">Change Detection</button>
+    <button data-view="reports">Reports</button>
+  </nav>
+</header>
+<div class="auth-notice" id="auth-notice" role="alert"><span id="auth-notice-text"></span><button class="btn ghost" id="auth-notice-close" type="button">Dismiss</button></div>
+<main>
+<section class="view active" id="dashboard">
+  <div class="hero">
+    <div><div class="eyebrow">Satellite land-use intelligence</div><h1>Understand our changing landscape.</h1><p>Explore satellite imagery, prepare land-cover analysis, assess flood-related indicators, and review changes across dates in one workspace.</p><div class="actions"><button class="btn" data-go="analysis">Start an analysis →</button><button class="btn secondary" data-go="map-explorer">Explore the map</button></div></div>
+    <div class="hero-art" aria-hidden="true">🛰️🌍</div>
+  </div>
+<div class="card lock-panel" id="dashboard-lock"><div class="lock-icon">🔒</div><h2>The dashboard needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <h2 class="quick-title">Workspace overview</h2>
+  <div class="grid g4">
+    <div class="card stat"><div><div class="stat-label">Analysis workspace</div><div class="value">Ready</div><div class="trend">Upload an image to begin</div></div><div class="icon">🛰️</div></div>
+    <div class="card stat"><div><div class="stat-label">Map explorer</div><div class="value">Available</div><div class="trend">Location search enabled</div></div><div class="icon">🗺️</div></div>
+    <div class="card stat"><div><div class="stat-label">Land-use model</div><div class="value" id="dash-model">Sign in</div><div class="muted small" id="dash-model-note">Sign in to check the model</div></div><div class="icon">⚙️</div></div>
+    <div class="card stat"><div><div class="stat-label">Reports</div><div class="value">Draft</div><div class="muted small">Create a report preview</div></div><div class="icon">📄</div></div>
+  </div>
+  <h2 class="quick-title">GeoGuard features</h2>
+  <div class="quick">
+    <a href="#map-explorer" data-go="map-explorer"><div class="card"><div class="qicon">🗺️</div><h3>Map Explorer</h3><p>Search a place, switch between satellite, street and terrain layers, and download the map image.</p></div></a>
+    <a href="#analysis" data-go="analysis"><div class="card"><div class="qicon">🛰️</div><h3>Satellite Image Analysis</h3><p>Upload an image and prepare a land-cover classification request.</p></div></a>
+    <a href="#flood" data-go="flood"><div class="card"><div class="qicon">🌊</div><h3>Flood Assessment</h3><p>Open the flood assessment workspace and configure an assessment.</p></div></a>
+    <a href="#change" data-go="change"><div class="card"><div class="qicon">🕰️</div><h3>Change Detection</h3><p>Provide before-and-after imagery and dates for comparison.</p></div></a>
+    <a href="#reports" data-go="reports"><div class="card"><div class="qicon">📝</div><h3>Report Generation</h3><p>Configure report sections, preview, and export a report.</p></div></a>
+  </div>
+</section>
+
+<section class="view" id="map-explorer">
+  <div class="page-head"><div><div class="eyebrow">Explore locations</div><h1>Map Explorer</h1><p>Search for a place, inspect its map location, and view satellite imagery.</p></div><span class="status"><i class="dot"></i> Map service</span></div>
+<div class="card lock-panel" id="map-explorer-lock"><div class="lock-icon">🔒</div><h2>Map Explorer needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <div class="card">
+    <div class="map-tools"><input id="place-query" type="text" placeholder="Search a place (e.g. Dhaka, Sundarbans, Amazon)"><button class="btn" id="place-search">Search location</button></div>
+    <div class="map-wrap"><div id="map"></div></div>
+    <div class="map-meta"><span id="map-status">Map is ready. Search for a location or click the map.</span><span id="coordinates">Coordinates: —</span></div>
+    <div class="actions"><button class="btn secondary" id="satellite-layer">Satellite view</button><button class="btn secondary" id="street-layer">Street view</button><button class="btn secondary" id="terrain-layer">Terrain view</button><button class="btn ghost" id="download-map">Download visible map image</button></div>
+    <div class="notice">The map uses external map services. The download button saves a PNG image of the area currently shown on the map, in the base layer you have selected (satellite, street or terrain). The image is prepared by the GeoGuard backend, so it must be running.</div>
+  </div>
+  <div class="card" style="margin-top:17px"><h2>Find Sentinel-2 scenes</h2><p class="small muted">Search the Copernicus catalogue around the map marker (about 20 km square).</p>
+    <div class="scene-form"><div class="field"><label for="scene-from">From</label><input type="date" id="scene-from"></div><div class="field"><label for="scene-to">To</label><input type="date" id="scene-to"></div><div class="field"><label for="scene-cloud">Max cloud cover</label><select id="scene-cloud"><option value="5">5%</option><option value="10">10%</option><option value="20" selected>20%</option><option value="40">40%</option><option value="60">60%</option><option value="100">100%</option></select></div><button class="btn" id="scene-search">Search scenes</button></div>
+    <div class="notice" id="scene-message">Move the marker on the map, choose dates, then search.</div>
+    <div id="scene-results"></div>
+  </div>
+</section>
+
+<section class="view" id="analysis">
+  <div class="page-head"><div><div class="eyebrow">Land-cover classification</div><h1>Satellite Image Analysis</h1><p>Upload a satellite image and classify its land use with the EuroSAT ResNet18 model.</p></div><span class="status" id="analysis-status"><i class="dot"></i> Checking model…</span></div>
+<div class="card lock-panel" id="analysis-lock"><div class="lock-icon">🔒</div><h2>Satellite analysis needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <div class="grid g2">
+    <div class="card"><h2>Input image</h2><div class="preview" id="analysis-preview"><div class="placeholder">🛰️<br><b>No image selected</b><br><span class="small">Upload a satellite image to preview it here.</span></div></div>
+      <div class="field"><label for="analysis-file">Upload satellite image (JPG, PNG, WEBP or TIFF, up to 10 MB)</label><input type="file" id="analysis-file" accept="image/*"></div>
+      <div class="field"><label for="analysis-type">Analysis objective</label><select id="analysis-type"><option value="land-cover">Land cover</option><option value="water">Water bodies</option><option value="vegetation">Vegetation</option></select></div>
+      <button class="btn" id="prepare-analysis">Run analysis</button>
+      <div class="notice" id="analysis-message">The model gives one answer for the whole image. It was trained on small Sentinel-2 satellite tiles, so clear top-down views work best. For flooding, use the Flood Assessment page.</div>
+    </div>
+    <div class="card"><h2>Classification result</h2><div class="result-empty" id="analysis-result">No classification result yet.<br>Upload an image and run the analysis.</div></div>
+  </div>
+</section>
+
+<section class="view" id="flood">
+  <div class="page-head"><div><div class="eyebrow">Risk assessment workspace</div><h1>Flood Assessment</h1><p>Configure a flood assessment using an area of interest, imagery, and assessment settings.</p></div><span class="status"><i class="dot"></i> Assessment service not connected</span></div>
+<div class="card lock-panel" id="flood-lock"><div class="lock-icon">🔒</div><h2>Flood assessment needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <div class="grid g2">
+    <div class="card"><h2>Assessment inputs</h2>
+      <div class="field"><label for="flood-location">Area / location</label><input id="flood-location" type="text" placeholder="Enter an area name or coordinates"></div>
+      <div class="field-row"><div class="field"><label for="flood-date">Image / event date</label><input type="date" id="flood-date"></div><div class="field"><label for="flood-scenario">Scenario</label><select id="flood-scenario"><option>Flood extent screening</option><option>Potentially affected land</option><option>Water-body change</option></select></div></div>
+      <div class="field"><label for="flood-file">Upload satellite image (optional)</label><input type="file" id="flood-file" accept="image/*"></div>
+      <button class="btn" id="flood-prepare">Prepare assessment</button>
+      <div class="notice" id="flood-message">This screen is an interface only. Flood detection and risk calculations require an implemented backend service and suitable input data.</div>
+    </div>
+    <div class="card"><h2>Flood assessment output</h2><div class="result-empty" id="flood-result">No assessment has been run.<br>Complete the inputs and prepare an assessment.</div></div>
+  </div>
+</section>
+
+<section class="view" id="change">
+  <div class="page-head"><div><div class="eyebrow">Multi-date comparison</div><h1>Change Detection</h1><p>Provide two images of the same area and their dates to prepare a land-use change comparison.</p></div><span class="status"><i class="dot"></i> Pixel comparison or AI model</span></div>
+<div class="card lock-panel" id="change-lock"><div class="lock-icon">🔒</div><h2>Change detection needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <div class="mode-tabs" id="change-tabs"><button type="button" class="active" data-cmode="pixel">Pixel comparison · JPG / PNG</button><button type="button" data-cmode="ai">AI model · Sentinel-2 GeoTIFF</button></div>
+<div id="change-pixel">
+  <div class="card">
+    <div class="grid g2">
+      <div><h2>Earlier image</h2><div class="preview" id="before-preview"><div class="placeholder">Image from the earlier date</div></div><div class="field"><label for="before-file">Upload earlier image</label><input type="file" id="before-file" accept="image/*"></div><div class="field"><label for="before-date">Earlier date</label><input type="date" id="before-date"></div></div>
+      <div><h2>Later image</h2><div class="preview" id="after-preview"><div class="placeholder">Image from the later date</div></div><div class="field"><label for="after-file">Upload later image</label><input type="file" id="after-file" accept="image/*"></div><div class="field"><label for="after-date">Later date</label><input type="date" id="after-date"></div></div>
+    </div>
+    <div class="field"><label for="change-location">Location / area name</label><input type="text" id="change-location" placeholder="Enter the area being compared"></div>
+    <div class="field"><label for="change-sensitivity">Sensitivity</label><select id="change-sensitivity"><option value="low">Low – only strong changes</option><option value="medium" selected>Medium</option><option value="high">High – include subtle changes</option></select></div>
+    <button class="btn" id="prepare-change">Compare images</button>
+    <div class="notice" id="change-message">Upload two pictures of the same area. GeoGuard compares them pixel by pixel and highlights where they differ. Clouds, shadows and lighting also show up as change; land-cover classes need the ML model.</div>
+  </div>
+  <div class="card" id="change-output" style="margin-top:17px;display:none"><h2>Change analysis</h2><div class="split-preview"><div><div class="preview" id="before-output"></div><p class="small muted" id="before-caption"></p></div><div><div class="preview" id="after-output"></div><p class="small muted" id="after-caption"></p></div></div>
+  <div class="check-list" style="margin-top:12px"><label><input type="checkbox" id="show-changes" checked> Highlight changes in red on the later image</label></div>
+  <table class="metric-table" style="margin-top:12px"><tbody>
+    <tr><th>Changed area</th><td id="res-changed"></td></tr>
+    <tr><th>Change level</th><td id="res-level"></td></tr>
+    <tr><th>Scene alignment</th><td id="res-alignment"></td></tr>
+    <tr><th>Time between images</th><td id="res-days"></td></tr>
+    <tr><th>Compared at</th><td id="res-size"></td></tr>
+    <tr><th>Change classes</th><td>Needs the ML model</td></tr>
+  </tbody></table>
+  <div id="change-warnings"></div>
+  <p class="small muted" id="change-disclaimer"></p></div>
+</div>
+<div id="change-ai" class="is-hidden">
+  <div class="card">
+    <div class="grid g2">
+      <div><h2>Earlier image</h2><div class="field"><label for="ai-before-file">Upload earlier GeoTIFF (13 bands, .tif)</label><input type="file" id="ai-before-file" accept=".tif,.tiff"></div><p class="small muted" id="ai-before-name">No file selected</p></div>
+      <div><h2>Later image</h2><div class="field"><label for="ai-after-file">Upload later GeoTIFF (same area and pixel grid)</label><input type="file" id="ai-after-file" accept=".tif,.tiff"></div><p class="small muted" id="ai-after-name">No file selected</p></div>
+    </div>
+    <div class="field"><label for="ai-threshold">Decision threshold: <b id="ai-threshold-value">0.50</b></label><input type="range" id="ai-threshold" min="0.1" max="0.9" step="0.05" value="0.5"><p class="small muted">Lower finds more (and more false) changes; higher keeps only confident ones.</p></div>
+    <button class="btn" id="run-ai-change">Run AI change detection</button>
+    <div class="notice" id="ai-change-message">Upload two aligned 13-band Sentinel-2 GeoTIFFs (bands B01–B12 in order, up to 150 MB each). The Siamese U-Net marks the pixels that changed; it does not say why.</div>
+  </div>
+  <div class="card" id="ai-change-output" style="margin-top:17px;display:none"><h2>Model results</h2>
+    <div class="ai-stage"><img id="ai-preview" alt="Later scene"><img id="ai-overlay" alt="Detected changes highlighted in red"></div>
+    <div class="check-list" style="margin-top:12px"><label><input type="checkbox" id="ai-show-changes" checked> Highlight changes in red</label></div>
+    <table class="metric-table" style="margin-top:12px"><tbody>
+      <tr><th>Changed area</th><td id="ai-res-changed"></td></tr>
+      <tr><th>Change level</th><td id="ai-res-level"></td></tr>
+      <tr><th>Threshold</th><td id="ai-res-threshold"></td></tr>
+      <tr><th>Model accuracy (test cities)</th><td id="ai-res-accuracy"></td></tr>
+      <tr><th>Image size</th><td id="ai-res-size"></td></tr>
+    </tbody></table>
+    <div id="ai-change-warnings"></div>
+    <p class="small muted" id="ai-change-disclaimer"></p>
+  </div>
+</div>
+</section>
+
+<section class="view" id="reports">
+  <div class="page-head"><div><div class="eyebrow">Analysis documentation</div><h1>Report Generation</h1><p>Choose what to include, preview the report built by the GeoGuard backend, and export it as a text file or print-ready PDF.</p></div><span class="status"><i class="dot"></i> Built from your real results (no AI needed)</span></div>
+<div class="card lock-panel" id="reports-lock"><div class="lock-icon">🔒</div><h2>Reports needs you to sign in</h2><p class="lock-text">Checking your sign-in…</p><button class="btn lock-signin" type="button" style="display:none">Sign in with Google</button></div>
+  <div class="grid g2">
+    <div class="card"><h2>Report settings</h2>
+      <div class="field"><label for="report-title">Report title</label><input type="text" id="report-title" maxlength="120" value="GeoGuard Monitoring Report"></div>
+      <div class="field"><label>Location and map layer</label><div class="muted small" id="report-where">Taken from the marker on the Map Explorer page.</div></div>
+      <div class="field"><label>Include sections</label><div class="check-list">
+        <label><input type="checkbox" value="summary" checked> Summary and next steps</label>
+        <label><input type="checkbox" value="map" checked> Map information</label>
+        <label><input type="checkbox" value="workflow" checked> Workflow status</label>
+        <label><input type="checkbox" value="limitations" checked> Data and model limitations</label>
+      </div></div>
+      <div class="actions"><button class="btn" id="build-report">Generate report preview</button><button class="btn secondary" id="download-report" disabled>Download TXT</button><button class="btn ghost" id="print-report" disabled>Print / Save PDF</button></div>
+      <div class="notice" id="report-message" style="display:none"></div>
+      <div class="notice">Reports are put together by the GeoGuard backend from the information in the app (map location, layer and your latest change-detection result). No AI or LLM is used, and flood or satellite model results are never invented.</div>
+    </div>
+    <div class="card"><h2>Report preview</h2><div class="report-preview" id="report-preview"><div class="empty">Your report preview will appear here after you generate it.</div></div></div>
+  </div>
+</section>
+</main>
+<footer>GeoGuard · Satellite land-use explorer</footer>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+// Page backgrounds (hotlinked public images; a dark-green gradient shows if they cannot load)
+(function(){
+const NASA='https://assets.science.nasa.gov/';
+const d=new Date(Date.now()-3*864e5).toISOString().slice(0,10);
+const BG={
+'dashboard':{img:NASA+'content/dam/science/esd/eo/images/imagerecords/153000/153803/ISS069-E-37411-37415.jpg/jcr:content/renditions/cq5dam.web.1280.1280.jpeg',credit:'Cairo at night, astronaut photograph from the ISS · NASA Earth Observatory'},
+'map-explorer':{tiles:true,credit:'Terrain of Dhaka · Map data © OpenStreetMap contributors, SRTM · Style © OpenTopoMap (CC-BY-SA)'},
+'analysis':{img:'https://www.nasa.gov/wp-content/uploads/2023/03/190844main_GPN-2002-000166_full.jpg',credit:'Sputnik 1, the first artificial satellite (1957) · NASA'},
+'flood':{img:NASA+'dynamicimage/assets/science/esd/eo/images/imagerecords/147000/147057/bangladeshflooding721_amo_2020154_web.jpg',credit:'Flooding in Bangladesh, June 2020 · NASA Earth Observatory (Aqua/MODIS)'},
+'change':{img:'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?version=1.1.1&service=WMS&request=GetMap&layers=MODIS_Terra_CorrectedReflectance_TrueColor&styles=&format=image/jpeg&srs=EPSG:4326&bbox=-75,-12,-50,5&width=1500&height=1020&time='+d,credit:'Amazon basin, MODIS true colour, '+d+' · NASA GIBS'},
+'reports':{img:NASA+'content/dam/science/esd/eo/images/imagerecords/7000/7028/sundarban_l7_2000331.jpg/jcr:content/renditions/cq5dam.web.1280.1280.jpeg',credit:'The Sundarbans · Landsat 7, NASA Earth Observatory'}
+};
+const loaded={};
+window.setPageBackground=function(id){
+  document.body.dataset.view=id;
+  const c=BG[id];if(!c)return;
+  const el=document.querySelector('.page-bg[data-for="'+id+'"]');
+  if(!loaded[id]&&el){loaded[id]=1;
+    if(c.tiles){const box=document.getElementById('dhaka-tiles'),sv=['a','b','c'];let n=0;
+      for(let y=1771;y<=1775;y++)for(let x=3072;x<=3079;x++){const im=new Image();im.alt='';im.loading='lazy';im.referrerPolicy='no-referrer';im.onerror=()=>{im.style.visibility='hidden'};im.src='https://'+sv[n++%3]+'.tile.opentopomap.org/12/'+x+'/'+y+'.png';box.appendChild(im)}}
+    else{const t=new Image();t.onload=()=>{el.style.backgroundImage='url("'+c.img+'")'};t.referrerPolicy='no-referrer';t.src=c.img}}
+  const cr=document.getElementById('bg-credit');if(cr)cr.textContent=c.credit;
+};
+})();
+const $=id=>document.getElementById(id);
+let toastTimer;
+let geoMap=null,streetTiles=null,satelliteTiles=null,terrainTiles=null,activeMarker=null;
+function toast(message){const el=$('toast');el.textContent=message;el.style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.style.display='none',2600)}
+function showView(id){setPageBackground(id);if(id==='analysis'||id==='dashboard'){try{checkAnalysisService()}catch(e){}}document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===id));document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===id));history.replaceState(null,'','#'+id);if(id==='map-explorer'&&geoMap){setTimeout(()=>geoMap.invalidateSize(),100)}window.scrollTo({top:0,behavior:'smooth'})}
+document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.view)));
+document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.go)));
+document.querySelectorAll('a[data-go]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();showView(a.dataset.go)}));
+setPageBackground('dashboard');const initial=location.hash.slice(1);if(initial&&$(initial)&&$(initial).classList.contains('view'))showView(initial);
+
+// Image previews
+function previewFile(inputId,previewId,callback){$(inputId).addEventListener('change',e=>{const file=e.target.files&&e.target.files[0];if(!file)return;if(!file.type.startsWith('image/')){toast('Please select an image file.');return}const url=URL.createObjectURL(file);$(previewId).innerHTML='';const img=document.createElement('img');img.src=url;img.alt='Selected satellite image preview';$(previewId).appendChild(img);if(callback)callback(file,url)})}
+let analysisImage=null,beforeImage=null,afterImage=null;
+previewFile('analysis-file','analysis-preview',(f,u)=>{analysisImage={file:f,url:u};$('analysis-result').innerHTML='Image selected: '+escapeHtml(f.name)+'.<br>Run the analysis to continue.'});
+previewFile('before-file','before-preview',(f,u)=>{beforeImage={file:f,url:u}});
+previewFile('after-file','after-preview',(f,u)=>{afterImage={file:f,url:u}});
+function renderLandUse(r){const rows=r.top_predictions.map(p=>'<div class="pred-row"><span>'+escapeHtml(p.label)+'</span><div class="pred-track"><div style="width:'+Math.max(p.confidence,1)+'%"></div></div><b>'+p.confidence+'%</b></div>').join('');
+return '<span class="pill">'+escapeHtml(r.prediction.confidence+'% · '+r.confidence_level+' confidence')+'</span><h3 class="pred-title">'+escapeHtml(r.prediction.label)+'</h3><p class="small"><b>'+escapeHtml(r.focus.label)+':</b> '+escapeHtml(r.focus.message)+'</p><div class="pred-bars">'+rows+'</div><p class="small">'+escapeHtml(r.summary)+'</p><ul class="pred-warn">'+r.warnings.map(w=>'<li>'+escapeHtml(w)+'</li>').join('')+'</ul><p class="small muted">'+escapeHtml(r.disclaimer)+' Model: '+escapeHtml(r.model)+' · image '+r.image_size.width+' × '+r.image_size.height+'px.</p>'}
+let analysisBusy=false;
+$('prepare-analysis').addEventListener('click',async()=>{if(analysisBusy)return;if(!analysisImage){toast('Upload an image first.');return}
+const form=new FormData();form.append('task','land_use');form.append('image',analysisImage.file);form.append('analysis_type',$('analysis-type').value);
+analysisBusy=true;$('prepare-analysis').disabled=true;$('prepare-analysis').textContent='Analysing…';$('analysis-message').textContent='The model is classifying your image…';
+try{const res=await fetch(API_BASE+'/api/ai/analyze',{method:'POST',body:form,credentials:'include'});const data=await res.json().catch(()=>({}));
+if(!res.ok){if(res.status===401)refreshAuth();$('analysis-message').textContent=data.error||'Unable to analyse the image. Please try again.';return}
+$('analysis-result').innerHTML=renderLandUse(data.result);$('analysis-message').textContent='Analysis complete.';setAnalysisStatus(true,'Model ready')}
+catch(e){$('analysis-message').textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}
+finally{analysisBusy=false;$('prepare-analysis').disabled=false;$('prepare-analysis').textContent='Run analysis'}});
+function setAnalysisStatus(ok,text){const dm=$('dash-model');if(dm){dm.textContent=ok?'Ready':'Unavailable';$('dash-model-note').textContent=ok?'EuroSAT ResNet18 classifier':'The model could not be loaded'}const el=$('analysis-status');el.innerHTML='<i class="dot"></i> '+escapeHtml(text);el.classList.toggle('off',!ok)}
+async function checkAnalysisService(){try{if(authLocked())return;const res=await fetch(API_BASE+'/api/ai/status',{credentials:'include'});if(res.status===401){refreshAuth();return}const d=((await res.json()).agents||[]).find(a=>a.task==='land_use')||{ready:false,message:'Model status unavailable.'};setAnalysisStatus(d.ready,d.ready?'Model ready':'Model unavailable');if(!d.ready)$('analysis-message').textContent=d.message}catch(e){setAnalysisStatus(false,'Server unreachable')}}
+$('flood-prepare').addEventListener('click',()=>{const loc=$('flood-location').value.trim();if(!loc&&!$('flood-file').files.length){toast('Enter a location or upload an image.');return}$('flood-message').textContent='Flood assessment inputs are prepared. The flood analysis service is not connected, so no risk score or flood extent has been calculated.';$('flood-result').innerHTML='<span class="pill">Inputs prepared</span><p class="small">Area: '+escapeHtml(loc||'Uploaded image')+'</p><p class="small">Scenario: '+escapeHtml($('flood-scenario').value)+'</p><p class="small muted">No flood prediction is available yet.</p>'});
+// Change detection: send both images to the backend and show where they differ
+let changeBusy=false;
+const ALIGNMENT_TEXT={good:'Good',fair:'Fair',poor:'Poor',unknown:'Unknown'};
+function showChangeResult(data,d1,d2){
+lastChange=summariseChange(data);
+$('change-output').style.display='block';
+const beforeBox=$('before-output');beforeBox.innerHTML='';
+const beforeImg=document.createElement('img');beforeImg.alt='Earlier satellite image';beforeImg.src=beforeImage.url;beforeBox.appendChild(beforeImg);
+// The wrapper hugs the later image, so the red layer lines up with it exactly.
+const wrap=document.createElement('div');wrap.style.cssText='position:relative;display:inline-block;line-height:0;max-width:100%';
+const afterImg=document.createElement('img');afterImg.alt='Later satellite image';afterImg.src=afterImage.url;
+const layer=document.createElement('img');layer.id='overlay-layer';layer.alt='Detected changes highlighted in red';layer.src=data.overlay;
+layer.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;max-width:none;max-height:none;object-fit:fill;pointer-events:none';
+layer.style.display=$('show-changes').checked?'':'none';
+wrap.appendChild(afterImg);wrap.appendChild(layer);
+const afterBox=$('after-output');afterBox.innerHTML='';afterBox.appendChild(wrap);
+$('before-caption').textContent='Earlier image · '+(d1||'Date not specified');
+$('after-caption').textContent='Later image · '+(d2||'Date not specified');
+$('res-changed').textContent=data.changed_percent.toFixed(1)+'% of the scene';
+$('res-level').textContent=data.change_level_label;
+$('res-alignment').textContent=ALIGNMENT_TEXT[data.alignment.label]+(data.alignment.score==null?'':' (similarity '+data.alignment.score.toFixed(2)+')');
+$('res-days').textContent=data.days_between==null?'Not available (enter both dates)':data.days_between+' days';
+$('res-size').textContent=data.working_size.width+' × '+data.working_size.height+' px · '+data.changed_pixels.toLocaleString()+' of '+data.total_pixels.toLocaleString()+' pixels differ';
+$('change-warnings').innerHTML=data.warnings.map(w=>'<div class="notice">'+escapeHtml(w)+'</div>').join('');
+$('change-disclaimer').textContent=data.disclaimer;
+$('change-output').scrollIntoView({behavior:'smooth',block:'start'});
+}
+$('show-changes').addEventListener('change',e=>{const layer=$('overlay-layer');if(layer)layer.style.display=e.target.checked?'':'none'});
+// Any new input makes the old result out of date, so hide it.
+['before-file','after-file','before-date','after-date','change-sensitivity'].forEach(id=>$(id).addEventListener('change',()=>{$('change-output').style.display='none';lastChange=null}));
+$('prepare-change').addEventListener('click',async()=>{
+if(changeBusy)return;
+if(!beforeImage||!afterImage){toast('Upload both earlier and later images.');return}
+const d1=$('before-date').value,d2=$('after-date').value;
+if(d1&&d2&&d1>d2){toast('The later date must not be before the earlier date.');return}
+const form=new FormData();form.append('before',beforeImage.file);form.append('after',afterImage.file);
+if(d1)form.append('before_date',d1);if(d2)form.append('after_date',d2);
+form.append('sensitivity',$('change-sensitivity').value);
+const button=$('prepare-change'),label=button.textContent,message=$('change-message');
+changeBusy=true;button.disabled=true;button.textContent='Comparing images…';message.textContent='Comparing the two images…';$('change-output').style.display='none';lastChange=null;
+try{
+const res=await fetch(API_BASE+'/api/change-detection',{method:'POST',body:form,credentials:'include'});if(res.status===401)refreshAuth();
+const data=await res.json().catch(()=>({}));
+if(!res.ok){message.textContent=data.error||'Unable to compare the images. Please try again.';return}
+message.textContent='Comparison complete. The change analysis is shown below.';
+showChangeResult(data,d1,d2);
+}catch(e){message.textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}
+finally{changeBusy=false;button.disabled=false;button.textContent=label}
+});
+
+// Reports: the GeoGuard backend builds the report from real data (no LLM involved)
+let reportText='',reportTitle='',lastChange=null;
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+// The numbers of a finished comparison, in the shape POST /api/reports expects
+function summariseChange(d){const label=(d.alignment&&d.alignment.label)||'';return{changed_percent:d.changed_percent,change_level_label:d.change_level_label,sensitivity:d.sensitivity,before_date:(d.before&&d.before.date)||null,after_date:(d.after&&d.after.date)||null,days_between:d.days_between==null?null:d.days_between,alignment_label:label?label[0].toUpperCase()+label.slice(1):null,alignment_score:d.alignment&&d.alignment.score!=null?d.alignment.score:null,changed_pixels:d.changed_pixels,total_pixels:d.total_pixels,warnings:(d.warnings||[]).slice(0,10)}}
+const LAYER_LABELS={satellite:'Satellite Imagery',street:'Street Map',terrain:'Terrain'};
+function reportPoint(){const p=activeMarker?activeMarker.getLatLng():{lat:23.8103,lng:90.4125};return{lat:p.lat,lon:((((p.lng+180)%360)+360)%360)-180}}// the map can wrap around the world; the API wants -180..180
+function reportLayer(){return geoMap?(geoMap.hasLayer(satelliteTiles)?'satellite':geoMap.hasLayer(terrainTiles)?'terrain':'street'):'satellite'}
+function refreshReportWhere(){const p=reportPoint();$('report-where').textContent=p.lat.toFixed(5)+', '+p.lon.toFixed(5)+' · '+LAYER_LABELS[reportLayer()]+' layer'+(lastChange?' · includes your latest change-detection result ('+lastChange.changed_percent.toFixed(1)+'% changed)':' · no change-detection result yet')}
+const baseShowView=showView;showView=function(id){baseShowView(id);if(id==='reports')refreshReportWhere()};
+function reportMessage(text){const box=$('report-message');box.textContent=text;box.style.display=text?'block':'none'}
+function renderReport(data){const paragraphs=t=>escapeHtml(t).replace(/\n/g,'<br>');$('report-preview').innerHTML='<h3>'+escapeHtml(data.title)+'</h3><p class="small muted">Generated: '+escapeHtml(data.generated_at.replace('T',' ').replace('+00:00',' UTC'))+'</p>'+data.sections.map(s=>'<div class="divider"></div><h3>'+escapeHtml(s.title)+'</h3><p>'+paragraphs(s.body)+'</p>').join('')}
+$('build-report').addEventListener('click',async()=>{const button=$('build-report');if(button.disabled)return;
+const picked=[...document.querySelectorAll('#reports .check-list input:checked')].map(x=>x.value);const point=reportPoint();
+button.disabled=true;button.textContent='Building report…';reportMessage('');
+try{const response=await fetch(API_BASE+'/api/reports',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:$('report-title').value.trim()||'GeoGuard Monitoring Report',location:point,layer:reportLayer(),include_summary:picked.includes('summary'),include_map:picked.includes('map'),include_workflow:picked.includes('workflow'),include_limitations:picked.includes('limitations'),change_detection:lastChange})});
+const data=await response.json().catch(()=>({}));
+if(response.status===401)refreshAuth();
+if(!response.ok){reportText='';$('download-report').disabled=true;$('print-report').disabled=true;reportMessage(data.error||'Unable to build the report. Please try again.');return}
+reportText=data.text;reportTitle=data.title;renderReport(data);reportMessage((data.warnings||[]).join(' '));$('download-report').disabled=false;$('print-report').disabled=false;refreshReportWhere()}
+catch(error){reportText='';$('download-report').disabled=true;$('print-report').disabled=true;reportMessage('Unable to reach the GeoGuard server. Make sure the backend is running and try again.')}
+finally{button.disabled=false;button.textContent='Generate report preview'}});
+$('download-report').addEventListener('click',()=>{if(!reportText)return;const blob=new Blob([reportText],{type:'text/plain;charset=utf-8'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='GeoGuard_Monitoring_Report.txt';a.click();URL.revokeObjectURL(url)});
+$('print-report').addEventListener('click',()=>{if(!reportText)return;const w=window.open('','_blank');if(!w){toast('Allow pop-ups to print the report.');return}w.document.write('<!doctype html><html><head><title>GeoGuard Report</title><style>body{font:14px/1.6 Arial,sans-serif;max-width:800px;margin:40px auto;padding:0 20px;color:#243328}h1{color:#24613e}h2{margin-top:28px}</style></head><body><h1>'+escapeHtml(reportTitle)+'</h1>'+reportText.split('\n\n').slice(1).map(p=>'<p>'+escapeHtml(p).replace(/\n/g,'<br>')+'</p>').join('')+'<\/body><\/html>');w.document.close();w.focus();w.print()});
+
+// Sign in with Google: the backend does the whole sign-in; this page only asks "who is signed in?"
+const AUTH_ERRORS={cancelled:'Google sign-in was cancelled.',invalid_state:'The sign-in could not be verified (it may have expired). Please try again.',token_exchange_failed:'Google did not complete the sign-in. Please try again in a moment.',invalid_token:"Google's sign-in response could not be verified.",email_not_verified:'Your Google email address is not verified.',not_allowed:'This Google account is not allowed to use GeoGuard.',not_configured:'Google sign-in is not set up on the server yet (see backend/.env).'};
+let authState={loaded:false,unreachable:false,authRequired:true,user:null};
+function authLocked(){return!authState.user&&(!authState.loaded||authState.unreachable||authState.authRequired)}
+function showAuthNotice(text){$('auth-notice-text').textContent=text;$('auth-notice').style.display=text?'flex':'none'}
+function renderAuth(){
+const area=$('auth-area');area.textContent='';
+if(authState.loaded&&!authState.unreachable){
+if(authState.user){const u=authState.user;
+let pic;if(u.picture){pic=document.createElement('img');pic.className='auth-pic';pic.alt='';pic.referrerPolicy='no-referrer';pic.src=u.picture}else{pic=document.createElement('div');pic.className='auth-initial';pic.textContent=(u.name||'?').slice(0,1).toUpperCase()}
+const names=document.createElement('div');names.className='auth-names';const n=document.createElement('strong');n.textContent=u.name;const e=document.createElement('small');e.textContent=u.email;names.append(n,e);
+const out=document.createElement('button');out.className='btn ghost';out.type='button';out.id='sign-out';out.textContent='Sign out';out.addEventListener('click',signOut);
+area.append(pic,names,out)}
+else{const b=document.createElement('button');b.className='btn';b.type='button';b.id='sign-in';b.textContent='Sign in with Google';b.addEventListener('click',signIn);area.appendChild(b)}}
+const locked=authLocked();
+['dashboard','map-explorer','analysis','flood','change','reports'].forEach(id=>{$(id).classList.toggle('locked',locked);
+const text=document.querySelector('#'+id+'-lock .lock-text'),btn=document.querySelector('#'+id+'-lock .lock-signin');
+if(!authState.loaded){text.textContent='Checking your sign-in…';btn.style.display='none'}
+else if(authState.unreachable){text.textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000), then reload the page.';btn.style.display='none'}
+else{text.textContent='Sign in with your Google account to use this feature. GeoGuard only receives your name, email address and profile picture.';btn.style.display=''}});if(typeof geoMap!=='undefined'&&geoMap)setTimeout(()=>geoMap.invalidateSize(),100);if(!locked)checkAnalysisService()}
+async function refreshAuth(){
+try{const response=await fetch(API_BASE+'/api/auth/me',{credentials:'include'});const data=await response.json();
+const wasSignedIn=!!authState.user;authState={loaded:true,unreachable:false,authRequired:data.auth_required,user:data.user};
+if(wasSignedIn&&!data.user)clearSignedInWork()}
+catch(error){authState={...authState,loaded:true,unreachable:true}}
+renderAuth()}
+function clearSignedInWork(){lastChange=null;reportText='';$('download-report').disabled=true;$('print-report').disabled=true;$('report-preview').innerHTML='<div class="empty">Your report preview will appear here after you generate it.</div>';reportMessage('')}
+function signIn(){if(location.protocol==='file:'){toast('Open this page through Live Server (http://localhost:5500) to sign in.');return}
+location.assign(API_BASE+'/api/auth/google/login?return_to='+encodeURIComponent(location.origin+location.pathname))}
+async function signOut(){try{await fetch(API_BASE+'/api/auth/logout',{method:'POST',credentials:'include'})}catch(error){}
+await refreshAuth()}
+document.querySelectorAll('.lock-signin').forEach(b=>b.addEventListener('click',signIn));
+$('auth-notice-close').addEventListener('click',()=>showAuthNotice(''));
+// Google sends the browser back with ?auth_error=... when sign-in failed
+(()=>{const url=new URL(location.href),code=url.searchParams.get('auth_error');if(code){showAuthNotice(AUTH_ERRORS[code]||'Sign-in failed. Please try again.');url.searchParams.delete('auth_error');history.replaceState(null,'',url.pathname+url.search+url.hash)}})();
+
+// Map Explorer
+function updateCoords(lat,lng){$('coordinates').textContent='Coordinates: '+lat.toFixed(5)+', '+lng.toFixed(5)}
+function initMap(){if(!window.L){$('map').innerHTML='<div style="padding:30px;color:#6c7a70">Map library could not load. Check your internet connection.</div>';return}
+geoMap=L.map('map').setView([23.8103,90.4125],10);
+streetTiles=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'});
+satelliteTiles=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles &copy; Esri'}).addTo(geoMap);
+terrainTiles=L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',{maxZoom:17,attribution:'Map data &copy; OpenStreetMap contributors, SRTM | Style &copy; OpenTopoMap (CC-BY-SA)'}); // this map only goes up to zoom 17
+L.control.layers({'Satellite':satelliteTiles,'Street':streetTiles,'Terrain':terrainTiles}).addTo(geoMap);
+// The layer control can also switch to terrain from a deeper zoom, so keep the zoom within its limit
+geoMap.on('baselayerchange',e=>{if(e.layer===terrainTiles&&geoMap.getZoom()>17)geoMap.setZoom(17)});
+activeMarker=L.marker([23.8103,90.4125],{draggable:true}).addTo(geoMap).bindPopup('GeoGuard starting location: Dhaka').openPopup();updateCoords(23.8103,90.4125);
+activeMarker.on('dragend',()=>{const p=activeMarker.getLatLng();updateCoords(p.lat,p.lng);$('map-status').textContent='Marker position updated.'});
+geoMap.on('click',e=>{activeMarker.setLatLng(e.latlng);updateCoords(e.latlng.lat,e.latlng.lng);$('map-status').textContent='Selected map location.'});if(window.ResizeObserver){new ResizeObserver(()=>geoMap.invalidateSize()).observe($('map'))}
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initMap);else initMap();
+function showBase(layer){if(!geoMap||!layer)return;[satelliteTiles,streetTiles,terrainTiles].forEach(l=>{if(l!==layer&&geoMap.hasLayer(l))geoMap.removeLayer(l)});if(!geoMap.hasLayer(layer))layer.addTo(geoMap);if(layer===terrainTiles&&geoMap.getZoom()>17)geoMap.setZoom(17)}
+$('satellite-layer').addEventListener('click',()=>showBase(satelliteTiles));
+$('street-layer').addEventListener('click',()=>showBase(streetTiles));
+$('terrain-layer').addEventListener('click',()=>showBase(terrainTiles));
+const API_BASE='http://localhost:8000';
+// The sign-in cookie belongs to "localhost", so open this page as localhost (Live Server often uses 127.0.0.1)
+if(location.hostname==='127.0.0.1'){location.replace(location.href.replace('127.0.0.1','localhost'))}
+async function searchPlace(){const q=$('place-query').value.trim();if(!q){toast('Enter a place name first.');return}if(!geoMap){toast('Map is unavailable.');return}$('map-status').textContent='Searching for '+q+'…';try{const res=await fetch(API_BASE+'/api/search?limit=1&q='+encodeURIComponent(q),{credentials:'include'});const data=await res.json().catch(()=>({}));if(!res.ok){if(res.status===401)refreshAuth();$('map-status').textContent=data.error||'Location search failed. Please try again.';return}if(!data.results||!data.results.length){$('map-status').textContent='No matching location found.';return}const p=data.results[0],lat=p.lat,lon=p.lon;geoMap.setView([lat,lon],13);activeMarker.setLatLng([lat,lon]).bindPopup(escapeHtml(p.name)).openPopup();updateCoords(lat,lon);$('map-status').textContent=p.name}catch(e){$('map-status').textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}}
+$('place-search').addEventListener('click',searchPlace);$('place-query').addEventListener('keydown',e=>{if(e.key==='Enter')searchPlace()});
+// Download a satellite image (PNG) of the area currently visible on the map
+async function downloadMapImage(){
+const button=$('download-map');
+if(!geoMap){toast('Map is unavailable.');return}
+if(button.disabled)return;
+const bounds=geoMap.getBounds(),center=geoMap.getCenter(),zoom=Math.round(geoMap.getZoom());
+const layerName=geoMap.hasLayer(satelliteTiles)?'satellite':geoMap.hasLayer(terrainTiles)?'terrain':'street'; // whichever base map is showing
+const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
+const query=new URLSearchParams({south:clamp(bounds.getSouth(),85).toFixed(6),west:clamp(bounds.getWest(),180).toFixed(6),north:clamp(bounds.getNorth(),85).toFixed(6),east:clamp(bounds.getEast(),180).toFixed(6),zoom:String(zoom),layer:layerName});
+const label=button.textContent;
+button.disabled=true;button.textContent='Preparing image…';$('map-status').textContent='Preparing '+layerName+' map image…';
+try{
+const res=await fetch(API_BASE+'/api/imagery?'+query,{credentials:'include'});
+if(res.status===401)refreshAuth();
+if(!res.ok){const data=await res.json().catch(()=>({}));$('map-status').textContent=data.error||'Unable to download the map image. Please try again.';return}
+const url=URL.createObjectURL(await res.blob());
+const link=document.createElement('a');
+link.href=url;link.download='GeoGuard_'+layerName+'_'+center.lat.toFixed(4)+'_'+center.lng.toFixed(4)+'_z'+zoom+'.png';
+document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
+$('map-status').textContent='Map image downloaded.';toast('Map image downloaded.');
+}catch(e){$('map-status').textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}
+finally{button.disabled=false;button.textContent=label}
+}
+$('download-map').addEventListener('click',downloadMapImage);
+// Start: show the signed-in state (asked from the backend)
+
+// Change detection: pixel comparison or AI model
+document.querySelectorAll('#change-tabs button').forEach(b=>b.addEventListener('click',()=>{const ai=b.dataset.cmode==='ai';document.querySelectorAll('#change-tabs button').forEach(x=>x.classList.toggle('active',x===b));$('change-pixel').classList.toggle('is-hidden',ai);$('change-ai').classList.toggle('is-hidden',!ai);}));
+let aiBefore=null,aiAfter=null,aiBusy=false;
+$('ai-before-file').addEventListener('change',e=>{aiBefore=e.target.files[0]||null;$('ai-before-name').textContent=aiBefore?aiBefore.name:'No file selected'});
+$('ai-after-file').addEventListener('change',e=>{aiAfter=e.target.files[0]||null;$('ai-after-name').textContent=aiAfter?aiAfter.name:'No file selected'});
+$('ai-threshold').addEventListener('input',e=>{$('ai-threshold-value').textContent=Number(e.target.value).toFixed(2)});
+$('ai-show-changes').addEventListener('change',e=>{$('ai-overlay').style.display=e.target.checked?'block':'none'});
+function showAiResult(r){$('ai-preview').src=r.preview;$('ai-overlay').src=r.overlay;$('ai-overlay').style.display=$('ai-show-changes').checked?'block':'none';
+$('ai-res-changed').textContent=r.changed_percent.toFixed(1)+'% ('+r.changed_pixels.toLocaleString()+' of '+r.total_pixels.toLocaleString()+' pixels)';$('ai-res-level').textContent=r.change_level_label;$('ai-res-threshold').textContent=r.threshold;
+$('ai-res-accuracy').textContent=r.accuracy.f1==null?'Not available':'F1 '+r.accuracy.f1+' · IoU '+r.accuracy.iou;$('ai-res-size').textContent=r.image_size.width+' × '+r.image_size.height+' px (shown at '+r.preview_size.width+' × '+r.preview_size.height+')';
+$('ai-change-warnings').innerHTML=r.warnings.map(w=>'<div class="notice">'+escapeHtml(w)+'</div>').join('');$('ai-change-disclaimer').textContent=r.disclaimer;$('ai-change-output').style.display='block'}
+$('run-ai-change').addEventListener('click',async()=>{if(aiBusy)return;if(!aiBefore||!aiAfter){toast('Upload both GeoTIFF images first.');return}
+const form=new FormData();form.append('task','change_detection');form.append('date1',aiBefore);form.append('date2',aiAfter);form.append('threshold',$('ai-threshold').value);
+aiBusy=true;$('run-ai-change').disabled=true;$('run-ai-change').textContent='Running the model…';$('ai-change-message').textContent='The model is comparing the two scenes tile by tile. This can take a while for large images.';$('ai-change-output').style.display='none';
+try{const res=await fetch(API_BASE+'/api/ai/analyze',{method:'POST',body:form,credentials:'include'});const data=await res.json().catch(()=>({}));
+if(!res.ok){if(res.status===401)refreshAuth();$('ai-change-message').textContent=data.error||'Unable to analyse the images. Please try again.';return}
+showAiResult(data.result);$('ai-change-message').textContent='Analysis complete.'}
+catch(e){$('ai-change-message').textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}
+finally{aiBusy=false;$('run-ai-change').disabled=false;$('run-ai-change').textContent='Run AI change detection'}});
+
+// Map Explorer: Sentinel-2 scene search (Copernicus catalogue)
+(function(){const day=n=>new Date(Date.now()-n*864e5).toISOString().slice(0,10);$('scene-from').value=day(30);$('scene-to').value=day(0)})();
+let sceneBusy=false;
+$('scene-search').addEventListener('click',async()=>{if(sceneBusy)return;if(!activeMarker){toast('The map is not ready yet.');return}
+const p=activeMarker.getLatLng(),lat=p.lat,lon=((((p.lng+180)%360)+360)%360)-180,h=0.1;
+const bbox=[Math.max(-180,lon-h),Math.max(-90,lat-h),Math.min(180,lon+h),Math.min(90,lat+h)].map(v=>v.toFixed(5)).join(',');
+const form=new FormData();form.append('task','satellite_search');form.append('bbox',bbox);form.append('start_date',$('scene-from').value);form.append('end_date',$('scene-to').value);form.append('max_cloud_cover',$('scene-cloud').value);form.append('limit','10');
+sceneBusy=true;$('scene-search').disabled=true;$('scene-search').textContent='Searching…';$('scene-message').textContent='Searching the Copernicus catalogue…';$('scene-results').innerHTML='';
+try{const res=await fetch(API_BASE+'/api/ai/analyze',{method:'POST',body:form,credentials:'include'});const data=await res.json().catch(()=>({}));
+if(!res.ok){if(res.status===401)refreshAuth();$('scene-message').textContent=data.error||'Unable to search the satellite catalogue.';return}
+const r=data.result;$('scene-message').textContent=r.message+(r.total_results?' ('+r.total_results+' shown, newest first)':'');
+$('scene-results').innerHTML=r.products.map(x=>'<div class="scene-row">'+(x.thumbnail?'<img src="'+escapeHtml(x.thumbnail)+'" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display=\'none\'">':'<div class="scene-thumb">▧</div>')+'<div><b>'+escapeHtml(x.acquisition_date?x.acquisition_date.slice(0,10):'Unknown date')+'</b><small>'+escapeHtml(x.satellite||'Sentinel-2')+' · cloud '+(x.cloud_cover_percent==null?'n/a':x.cloud_cover_percent.toFixed(1)+'%')+'</small><small class="scene-id">'+escapeHtml(x.product_id||'')+'</small></div></div>').join('')+'<p class="small muted">'+escapeHtml(r.disclaimer)+'</p>'}
+catch(e){$('scene-message').textContent='Unable to reach the GeoGuard server. Make sure the backend is running (http://localhost:8000) and try again.'}
+finally{sceneBusy=false;$('scene-search').disabled=false;$('scene-search').textContent='Search scenes'}});
+renderAuth();refreshAuth();
+</script>
+</body>
 </html>
