@@ -1,5 +1,4 @@
 From f05f90ba62ae287fcba63bdb500b403f8d4685c1 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
 Date: Wed, 9 Dec 2026 13:56:53 +0600
 Subject: [PATCH] Make the map image download follow the selected map layer
 
@@ -13,8 +12,6 @@ the map had no effect on the saved image.
   "Download map image"
 - Add street/terrain tile settings and 10 tests (68 total)
 
-Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
 ---
  backend/app/config.py           |  10 +++
  backend/app/routes/imagery.py   |  17 +++--
