@@ -1,0 +1,1208 @@
+From 352a704a71f84e319c6e0ff2d7a127a7dae55b19 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 03:22:34 +0600
+Subject: [PATCH] Add flood screening agent (water index) and Flood Assessment
+ page
+
+POST /api/ai/analyze task=flood_screening: NDWI for 13-band Sentinel-2
+GeoTIFFs, colour rules for pictures, optional earlier image to mark new
+water. React Flood Assessment page wired to it. No ML model needed.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QWFYTtooiWiAES6bSJ7hNe
+---
+ backend/AGENTS.md                   |   4 +-
+ backend/app/models/ai.py            |  26 +++
+ backend/app/routes/ai.py            |   9 +-
+ backend/app/services/coordinator.py |  32 ++-
+ backend/app/services/flood_agent.py | 283 ++++++++++++++++++++++++++
+ backend/tests/test_ai.py            |   7 +-
+ backend/tests/test_flood.py         | 272 +++++++++++++++++++++++++
+ frontend/src/App.jsx                | 305 +++++++++++++++-------------
+ 8 files changed, 787 insertions(+), 151 deletions(-)
+ create mode 100644 backend/app/services/flood_agent.py
+ create mode 100644 backend/tests/test_flood.py
+
+diff --git a/backend/AGENTS.md b/backend/AGENTS.md
+index a52eda9..5e785d0 100644
+--- a/backend/AGENTS.md
++++ b/backend/AGENTS.md
+@@ -14,7 +14,8 @@ GeoGuard backend --- checks the user is signed in (require_user)
+ Coordinator (backend/app/services/coordinator.py) --- picks the agent from `task`
+    |-- task=land_use         -> Land-use Classification Agent  -> EuroSAT ResNet18 weights
+    |-- task=change_detection -> Change Detection Agent         -> Siamese U-Net weights
+-   `-- task=satellite_search -> Satellite Data Agent           -> Copernicus STAC catalogue
++   |-- task=satellite_search -> Satellite Data Agent           -> Copernicus STAC catalogue
++   `-- task=flood_screening  -> Flood Screening Agent          -> water index (no ML model)
+ ```
+ 
+ The browser only ever talks to port 8000. Routing is plain code (no Gemini, no API key).
+@@ -29,6 +30,7 @@ The agents' own code in `multi-agent-backend/agents/` is used unchanged.
+ | `land_use` | `image` (JPG/PNG/WEBP/TIFF, <= 10 MB), `analysis_type` = `land-cover` / `water` / `vegetation` |
+ | `change_detection` | `date1`, `date2` (13-band Sentinel-2 GeoTIFFs, same size, CRS and grid, <= 150 MB each), `threshold` 0-1 (default 0.5) |
+ | `satellite_search` | `bbox` = `west,south,east,north` (max 5 degrees wide/high), `start_date`, `end_date` (YYYY-MM-DD, from June 2015), `max_cloud_cover` 0-100 (default 20), `limit` 1-50 (default 10) |
++| `flood_screening` | `image` (JPG/PNG/WEBP/TIFF up to 10 MB, or 13-band Sentinel-2 GeoTIFF up to 150 MB), optional `baseline` (earlier image, same kind/size/grid), `sensitivity` low/medium/high (default medium). Uses NDWI for GeoTIFFs, colour rules for pictures; no model weights needed |
+ 
+ The answer is `{ "task": ..., "agent": ..., "result": {...} }`; errors are `{ "error": "..." }`.
+ `GET /api/ai/status` says which agents are ready. Both need a signed-in user.
+diff --git a/backend/app/models/ai.py b/backend/app/models/ai.py
+index 7eb1575..13cf239 100644
+--- a/backend/app/models/ai.py
++++ b/backend/app/models/ai.py
+@@ -64,6 +64,32 @@ class SatelliteSearchResult(BaseModel):
+     disclaimer: str
+ 
+ 
++class FloodScreeningResult(BaseModel):
++    method: str
++    sensitivity: str
++    threshold: float
++    image_size: SizePx
++    preview_size: SizePx
++    total_pixels: int
++    water_pixels: int
++    water_percent: float
++    coverage_level: str
++    coverage_label: str
++    # Only when an earlier (baseline) image was given.
++    has_baseline: bool
++    baseline_water_percent: float | None = None
++    new_water_pixels: int | None = None
++    new_water_percent: float | None = None
++    lost_water_percent: float | None = None
++    warnings: list[str]
++    disclaimer: str
++    filenames: list[str]
++    # PNG data URLs at preview_size: the image in true colour, and a transparent
++    # layer: blue = water, red = water that is new compared with the baseline.
++    preview: str
++    overlay: str
++
++
+ class AiResponse(BaseModel):
+     task: str  # land_use, change_detection or satellite_search
+     agent: str  # which agent the coordinator chose
+diff --git a/backend/app/routes/ai.py b/backend/app/routes/ai.py
+index 33fade6..f602254 100644
+--- a/backend/app/routes/ai.py
++++ b/backend/app/routes/ai.py
+@@ -8,7 +8,7 @@ router = APIRouter(prefix="/api/ai", tags=["ai"])
+ 
+ @router.post("/analyze", response_model=AiResponse)
+ async def analyze(
+-    task: str = Form(..., description="land_use, change_detection or satellite_search"),
++    task: str = Form(..., description="land_use, change_detection, satellite_search or flood_screening"),
+     # land_use
+     image: UploadFile | None = File(None, description="land_use: satellite image (JPG, PNG, WEBP, TIFF)"),
+     analysis_type: str | None = Form(None, description="land_use: land-cover, water or vegetation"),
+@@ -16,6 +16,9 @@ async def analyze(
+     date1: UploadFile | None = File(None, description="change_detection: earlier 13-band GeoTIFF"),
+     date2: UploadFile | None = File(None, description="change_detection: later 13-band GeoTIFF"),
+     threshold: str | None = Form(None, description="change_detection: 0-1, default 0.5"),
++    # flood_screening (also uses `image`, plus an optional earlier image)
++    baseline: UploadFile | None = File(None, description="flood_screening: earlier image of the same area (optional)"),
++    sensitivity: str | None = Form(None, description="flood_screening: low, medium or high"),
+     # satellite_search
+     bbox: str | None = Form(None, description="satellite_search: west,south,east,north"),
+     start_date: str | None = Form(None, description="satellite_search: YYYY-MM-DD"),
+@@ -27,9 +30,9 @@ async def analyze(
+     form = {
+         "analysis_type": analysis_type, "threshold": threshold, "bbox": bbox,
+         "start_date": start_date, "end_date": end_date,
+-        "max_cloud_cover": max_cloud_cover, "limit": limit,
++        "max_cloud_cover": max_cloud_cover, "limit": limit, "sensitivity": sensitivity,
+     }
+-    return await coordinator.dispatch(task, form, {"image": image, "date1": date1, "date2": date2})
++    return await coordinator.dispatch(task, form, {"image": image, "date1": date1, "date2": date2, "baseline": baseline})
+ 
+ 
+ @router.get("/status", response_model=AiStatus)
+diff --git a/backend/app/services/coordinator.py b/backend/app/services/coordinator.py
+index 0f5abc2..2a4c1ca 100644
+--- a/backend/app/services/coordinator.py
++++ b/backend/app/services/coordinator.py
+@@ -6,6 +6,7 @@ one common envelope. Routing is plain code (no language model, no API key).
+     task = land_use          -> Land-use Classification Agent  (EuroSAT ResNet18)
+     task = change_detection  -> Change Detection Agent         (Siamese U-Net)
+     task = satellite_search  -> Satellite Data Agent           (Copernicus catalogue)
++    task = flood_screening   -> Flood Screening Agent          (water index, rule-based - no model)
+ """
+ 
+ import os
+@@ -15,12 +16,13 @@ from starlette.concurrency import run_in_threadpool
+ 
+ from app.errors import ApiError
+ from app.models.ai import AgentStatus, AiResponse, AiStatus
+-from app.services import analysis, change_agent, land_use_agent, satellite_agent
++from app.services import analysis, change_agent, flood_agent, land_use_agent, satellite_agent
+ 
+ AGENTS = {
+     "land_use": ("Land-use Classification Agent", land_use_agent),
+     "change_detection": ("Change Detection Agent", change_agent),
+     "satellite_search": ("Satellite Data Agent", satellite_agent),
++    "flood_screening": ("Flood Screening Agent", flood_agent),
+ }
+ CHANGE_MAX_BYTES = change_agent.MAX_UPLOAD_MB * 1024 * 1024
+ 
+@@ -40,11 +42,20 @@ async def _read_large(upload: UploadFile | None, label: str) -> tuple[bytes, str
+     return data, _name(upload, label)
+ 
+ 
++async def _read_limited(upload: UploadFile, label: str, limit: int) -> tuple[bytes, str]:
++    data = await upload.read(limit + 1)
++    if len(data) > limit:
++        raise ApiError(f"The {label} image is too large. The limit is {limit // (1024 * 1024)} MB.", 413)
++    if not data:
++        raise ApiError(f"The {label} image file is empty.", 422)
++    return data, _name(upload, label)
++
++
+ async def dispatch(task: str, form: dict, files: dict) -> AiResponse:
+     """`form` holds the text fields and `files` the uploads of the request."""
+     task = (task or "").strip().lower()
+     if task not in AGENTS:
+-        raise ApiError("Unknown task. Use land_use, change_detection or satellite_search.", 422)
++        raise ApiError("Unknown task. Use land_use, change_detection, satellite_search or flood_screening.", 422)
+     agent_name = AGENTS[task][0]
+ 
+     if task == "land_use":
+@@ -69,6 +80,23 @@ async def dispatch(task: str, form: dict, files: dict) -> AiResponse:
+         result = await run_in_threadpool(change_agent.analyze, data1, name1, data2, name2, threshold)
+         return AiResponse(task=task, agent=agent_name, result=result)
+ 
++    if task == "flood_screening":
++        sensitivity = flood_agent.validate_sensitivity(form.get("sensitivity"))
++        image = files.get("image")
++        if image is None or not image.filename:
++            raise ApiError("Upload a satellite image first.", 422)
++        later_name = _name(image, "satellite_image")
++        limit = flood_agent.MAX_TIF_BYTES if flood_agent.is_tif(later_name) else flood_agent.MAX_PICTURE_BYTES
++        data, later_name = await _read_limited(image, "satellite", limit)
++        baseline = files.get("baseline")
++        base_data = base_name = None
++        if baseline is not None and baseline.filename:
++            base_name = _name(baseline, "baseline")
++            base_limit = flood_agent.MAX_TIF_BYTES if flood_agent.is_tif(base_name) else flood_agent.MAX_PICTURE_BYTES
++            base_data, base_name = await _read_limited(baseline, "earlier", base_limit)
++        result = await run_in_threadpool(flood_agent.screen, data, later_name, base_data, base_name, sensitivity)
++        return AiResponse(task=task, agent=agent_name, result=result)
++
+     result = await satellite_agent.search(
+         form.get("bbox"), form.get("start_date"), form.get("end_date"),
+         form.get("max_cloud_cover"), form.get("limit"),
+diff --git a/backend/app/services/flood_agent.py b/backend/app/services/flood_agent.py
+new file mode 100644
+index 0000000..35858b8
+--- /dev/null
++++ b/backend/app/services/flood_agent.py
+@@ -0,0 +1,283 @@
++"""Flood screening: finds the water in a satellite image by fixed rules (no ML model).
++
++Two kinds of input:
++* A 13-band Sentinel-2 GeoTIFF: the normalised difference water index
++  NDWI = (green - near-infrared) / (green + near-infrared). Water is above a threshold.
++* An ordinary picture (JPG, PNG, WEBP, TIFF): a colour rule - blue/cyan hues that are
++  not too bright. This is much less reliable than NDWI and the result says so.
++
++With an optional earlier "baseline" image of the same area, the water that is new
++in the later image is reported as the likely flooded area. This is a screening aid,
++not a flood forecast, depth, or risk score."""
++
++import base64
++import io
++import os
++from pathlib import Path
++
++import numpy as np
++from PIL import Image, UnidentifiedImageError
++
++from app.errors import ApiError
++from app.models.ai import FloodScreeningResult, SizePx
++from app.services.agent_loader import installed
++
++MAX_PIXELS = 16_000_000
++MAX_TIF_BYTES = 150 * 1024 * 1024
++MAX_PICTURE_BYTES = 10 * 1024 * 1024
++PREVIEW_SIDE = 1024
++PICTURE_FORMATS = {"JPEG", "PNG", "WEBP", "TIFF"}
++# 13-band Sentinel-2 order: B01 B02 B03 B04 B05 B06 B07 B08 B8A B09 B10 B11 B12 (0-based)
++GREEN, RED, BLUE, NIR = 2, 3, 1, 7
++SENSITIVITY = {
++    # name: (NDWI threshold, minimum colour saturation for the picture rule)
++    "low": (0.15, 0.20),
++    "medium": (0.0, 0.12),
++    "high": (-0.10, 0.06),
++}
++WATER_COLOUR = (30, 110, 230, 150)
++NEW_WATER_COLOUR = (230, 40, 40, 200)
++
++DISCLAIMER = (
++    "This is a water screening from the image colours. It is not a flood forecast and gives "
++    "no depth, damage or population impact. Clouds, shadows, wet soil and dark surfaces can "
++    "be mistaken for water, and muddy flood water can be missed. Check it against other "
++    "sources before any real decision."
++)
++
++
++def info() -> dict:
++    note = "Ready." if installed("rasterio") else "Ready for pictures. GeoTIFF input needs rasterio."
++    return {"ready": True, "loaded": True, "device": None, "message": note}
++
++
++def reset() -> None:
++    pass
++
++
++def validate_sensitivity(value) -> str:
++    value = (value or "medium").strip().lower() if isinstance(value, str) or value is None else ""
++    if value not in SENSITIVITY:
++        raise ApiError("Sensitivity must be low, medium or high.", 422)
++    return value
++
++
++def is_tif(name: str) -> bool:
++    return Path(name or "").suffix.lower() in {".tif", ".tiff"}
++
++
++class Scene:
++    """One input image reduced to what the screening needs."""
++
++    def __init__(self, kind, rgb, water_score, grid):
++        self.kind = kind  # "ndwi" or "colour"
++        self.rgb = rgb  # uint8 (h, w, 3) for the preview
++        self.water_score = water_score  # float32 (h, w): NDWI, or None for colour input
++        self.grid = grid  # (crs, transform) for GeoTIFFs, else None
++
++    @property
++    def shape(self):
++        return self.rgb.shape[:2]
++
++
++def _stretch(rgb: np.ndarray) -> np.ndarray:
++    low, high = np.percentile(rgb, (2, 98))
++    if high - low < 1e-6:
++        high = low + 1e-6
++    return (np.clip((rgb - low) / (high - low), 0, 1) * 255).astype(np.uint8)
++
++
++def _read_picture(data: bytes) -> Scene:
++    try:
++        with Image.open(io.BytesIO(data)) as image:
++            if image.format not in PICTURE_FORMATS:
++                raise ApiError(f"The image is a {image.format} file. Use a JPG, PNG, WEBP or TIFF picture.", 422)
++            if image.width * image.height > MAX_PIXELS:
++                raise ApiError(f"The image is too large ({image.width} x {image.height} pixels). Crop it or use a smaller one.", 413)
++            rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
++    except ApiError:
++        raise
++    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
++        raise ApiError("The image could not be read. Use a JPG, PNG, WEBP or TIFF picture.", 422)
++    return Scene("colour", rgb, None, None)
++
++
++def _read_geotiff(data: bytes, name: str) -> Scene:
++    if not installed("rasterio"):
++        raise ApiError("GeoTIFF input needs the 'rasterio' package. Run: pip install -r requirements.txt, then restart.", 503)
++    import rasterio
++    from rasterio.errors import RasterioIOError
++
++    count = 0
++    try:
++        with rasterio.MemoryFile(data) as memory, memory.open() as src:
++            count = src.count
++            if src.width * src.height > MAX_PIXELS:
++                raise ApiError(f"{name} is too large ({src.width} x {src.height} pixels). Crop it first.", 413)
++            if src.count == 13:
++                bands = src.read([RED + 1, GREEN + 1, BLUE + 1, NIR + 1]).astype(np.float32)
++                red, green, blue, nir = bands
++                total = green + nir
++                with np.errstate(divide="ignore", invalid="ignore"):
++                    ndwi = np.where(total > 0, (green - nir) / total, -1.0).astype(np.float32)
++                rgb = _stretch(np.stack([red, green, blue], axis=-1))
++                return Scene("ndwi", rgb, ndwi, (str(src.crs), tuple(src.transform)))
++            if src.count in (3, 4):
++                rgb = np.moveaxis(src.read([1, 2, 3]), 0, -1).astype(np.float32)
++                if rgb.max() > 255:
++                    rgb = _stretch(rgb)
++                return Scene("colour", rgb.astype(np.uint8), None, (str(src.crs), tuple(src.transform)))
++    except ApiError:
++        raise
++    except (RasterioIOError, ValueError, MemoryError):
++        raise ApiError(f"{name} could not be read as a GeoTIFF.", 422)
++    raise ApiError(
++        f"{name} has {count} bands. Use a 13-band Sentinel-2 GeoTIFF (for the water index) or a 3-band colour picture.",
++        422,
++    )
++
++
++def read_scene(data: bytes, name: str) -> Scene:
++    if not data:
++        raise ApiError("The image file is empty.", 422)
++    if is_tif(name):
++        # An ordinary TIFF picture is fine too; try GeoTIFF rules only when rasterio is there.
++        if installed("rasterio"):
++            try:
++                return _read_geotiff(data, name)
++            except ApiError as problem:
++                if problem.status_code != 422 or "could not be read" not in problem.message:
++                    raise
++        return _read_picture(data)
++    return _read_picture(data)
++
++
++def _hue_saturation_value(rgb: np.ndarray):
++    f = rgb.astype(np.float32) / 255.0
++    r, g, b = f[..., 0], f[..., 1], f[..., 2]
++    v = f.max(axis=-1)
++    c = v - f.min(axis=-1)
++    s = np.where(v > 0, c / np.maximum(v, 1e-6), 0.0)
++    safe = np.maximum(c, 1e-6)
++    h = np.where(
++        v == r, ((g - b) / safe) % 6,
++        np.where(v == g, (b - r) / safe + 2, (r - g) / safe + 4),
++    ) * 60.0
++    h = np.where(c < 1e-6, 0.0, h)
++    return h, s, v
++
++
++def _majority(mask: np.ndarray) -> np.ndarray:
++    """Remove single-pixel speckle: keep a pixel when at least 4 of its 3x3 block are water."""
++    padded = np.pad(mask.astype(np.uint8), 1)
++    h, w = mask.shape
++    count = sum(padded[dy:dy + h, dx:dx + w] for dy in range(3) for dx in range(3))
++    return count >= 4
++
++
++def water_mask(scene: Scene, sensitivity: str) -> np.ndarray:
++    ndwi_threshold, min_saturation = SENSITIVITY[sensitivity]
++    if scene.kind == "ndwi":
++        raw = scene.water_score > ndwi_threshold
++    else:
++        h, s, v = _hue_saturation_value(scene.rgb)
++        raw = (h >= 170) & (h <= 260) & (s >= min_saturation) & (v <= 0.85)
++    return _majority(raw)
++
++
++def _level(percent: float) -> tuple[str, str]:
++    if percent < 1:
++        return "negligible", "Almost no water"
++    if percent < 10:
++        return "low", "Low water coverage"
++    if percent < 30:
++        return "moderate", "Moderate water coverage"
++    if percent < 60:
++        return "high", "High water coverage"
++    return "very_high", "Very high water coverage"
++
++
++def _data_url(image: Image.Image) -> str:
++    buffer = io.BytesIO()
++    image.save(buffer, format="PNG", optimize=True)
++    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
++
++
++def screen(data: bytes, name: str, baseline: bytes | None, baseline_name: str | None, sensitivity: str) -> dict:
++    """Blocking (run it in a worker thread). Returns FloodScreeningResult as a dict."""
++    scene = read_scene(data, name)
++    other = None
++    if baseline is not None:
++        other = read_scene(baseline, baseline_name or "baseline")
++        if other.kind != scene.kind:
++            raise ApiError("Use the same kind of image for both dates (both GeoTIFFs or both pictures).", 422)
++        if other.shape != scene.shape:
++            raise ApiError(
++                "The earlier and later images must have the same size. "
++                f"Earlier: {other.shape[1]}x{other.shape[0]}; later: {scene.shape[1]}x{scene.shape[0]}.",
++                422,
++            )
++        if scene.grid and other.grid and scene.grid != other.grid:
++            raise ApiError("The two GeoTIFFs must cover exactly the same area (same CRS and pixel grid).", 422)
++
++    mask = water_mask(scene, sensitivity)
++    height, width = mask.shape
++    total = int(mask.size)
++    water = int(mask.sum())
++    percent = round(water / total * 100, 2)
++    level, label = _level(percent)
++
++    base_mask = new = None
++    if other is not None:
++        base_mask = water_mask(other, sensitivity)
++        new = mask & ~base_mask
++
++    rgb = Image.fromarray(scene.rgb, mode="RGB")
++    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
++    layer.paste(Image.new("RGBA", (width, height), WATER_COLOUR), mask=Image.fromarray(mask.astype(np.uint8) * 255, mode="L"))
++    if new is not None:
++        layer.paste(Image.new("RGBA", (width, height), NEW_WATER_COLOUR), mask=Image.fromarray(new.astype(np.uint8) * 255, mode="L"))
++    scale = PREVIEW_SIDE / max(width, height)
++    if scale < 1:
++        size = (max(1, round(width * scale)), max(1, round(height * scale)))
++        rgb = rgb.resize(size, Image.Resampling.BILINEAR)
++        layer = layer.resize(size, Image.Resampling.NEAREST)
++
++    method = "NDWI (green / near-infrared)" if scene.kind == "ndwi" else "Colour-based water screening"
++    warnings = []
++    if scene.kind == "colour":
++        warnings.append(
++            "This image has no near-infrared band, so water is found from its colour only. "
++            "For a reliable water map use a 13-band Sentinel-2 GeoTIFF."
++        )
++    if other is None:
++        warnings.append("Add an earlier image of the same area to estimate which water is new (a likely flood).")
++    if min(width, height) < 32:
++        warnings.append("The image is very small, so the result may be unreliable.")
++
++    result = dict(
++        method=method,
++        sensitivity=sensitivity,
++        threshold=SENSITIVITY[sensitivity][0 if scene.kind == "ndwi" else 1],
++        image_size=SizePx(width=width, height=height),
++        preview_size=SizePx(width=rgb.width, height=rgb.height),
++        total_pixels=total,
++        water_pixels=water,
++        water_percent=percent,
++        coverage_level=level,
++        coverage_label=label,
++        has_baseline=other is not None,
++        warnings=warnings,
++        disclaimer=DISCLAIMER,
++        filenames=[name] + ([baseline_name] if other is not None else []),
++        preview=_data_url(rgb),
++        overlay=_data_url(layer),
++    )
++    if other is not None:
++        result.update(
++            baseline_water_percent=round(float(base_mask.sum()) / total * 100, 2),
++            new_water_pixels=int(new.sum()),
++            new_water_percent=round(float(new.sum()) / total * 100, 2),
++            lost_water_percent=round(float((base_mask & ~mask).sum()) / total * 100, 2),
++        )
++    return FloodScreeningResult(**result).model_dump()
+diff --git a/backend/tests/test_ai.py b/backend/tests/test_ai.py
+index f059766..bcbf4fb 100644
+--- a/backend/tests/test_ai.py
++++ b/backend/tests/test_ai.py
+@@ -19,7 +19,7 @@ URL = "/api/ai/analyze"
+ def test_unknown_task(client):
+     response = client.post(URL, data={"task": "make_coffee"})
+     assert response.status_code == 422
+-    assert "Unknown task" in response.json()["error"]
++    assert "Unknown task" in response.json()["error"] and "flood_screening" in response.json()["error"]
+ 
+ 
+ def test_task_is_required(client):
+@@ -33,17 +33,18 @@ def test_task_is_case_and_space_tolerant(client):
+     assert "Upload a satellite image" in client.post(URL, data={"task": " Land_Use"}).json()["error"]
+ 
+ 
+-def test_status_lists_the_three_agents(client):
++def test_status_lists_the_agents(client):
+     body = client.get("/api/ai/status").json()
+     assert [(a["task"], a["agent"]) for a in body["agents"]] == [
+         ("land_use", "Land-use Classification Agent"),
+         ("change_detection", "Change Detection Agent"),
+         ("satellite_search", "Satellite Data Agent"),
++        ("flood_screening", "Flood Screening Agent"),
+     ]
+ 
+ 
+ def test_everything_needs_a_sign_in(anon_client):
+-    for task in ("land_use", "change_detection", "satellite_search"):
++    for task in ("land_use", "change_detection", "satellite_search", "flood_screening"):
+         assert anon_client.post(URL, data={"task": task}).status_code == 401
+     assert anon_client.get("/api/ai/status").status_code == 401
+ 
+diff --git a/backend/tests/test_flood.py b/backend/tests/test_flood.py
+new file mode 100644
+index 0000000..5604c6e
+--- /dev/null
++++ b/backend/tests/test_flood.py
+@@ -0,0 +1,272 @@
++"""Flood screening (task=flood_screening): rule-based water detection, no ML model."""
++
++import base64
++import io
++
++import numpy as np
++import pytest
++from PIL import Image
++
++from app.services import flood_agent
++
++URL = "/api/ai/analyze"
++WATER = (20, 80, 200)  # blue
++LAND = (150, 110, 60)  # brown
++FOREST = (40, 120, 40)  # green
++
++
++def png(blocks, size=(60, 40)):
++    """blocks: list of (x0, y0, x1, y1, colour) painted over a land background."""
++    image = Image.new("RGB", size, LAND)
++    for x0, y0, x1, y1, colour in blocks:
++        image.paste(colour, (x0, y0, x1, y1))
++    buffer = io.BytesIO()
++    image.save(buffer, format="PNG")
++    return buffer.getvalue()
++
++
++def post(client, files, **form):
++    form.setdefault("task", "flood_screening")
++    return client.post(URL, files=files, data=form)
++
++
++def one(image, name="scene.png"):
++    return {"image": (name, image, "image/png")}
++
++
++def decode(url):
++    return Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))).convert("RGBA")
++
++
++# ------------------------------------------------------------- one image
++def test_finds_the_water_in_a_picture(client):
++    # a 20 x 20 lake in a 60 x 40 scene = 400 / 2400 pixels
++    response = post(client, one(png([(10, 10, 30, 30, WATER)])))
++
++    assert response.status_code == 200
++    body = response.json()
++    assert (body["task"], body["agent"]) == ("flood_screening", "Flood Screening Agent")
++    result = body["result"]
++    assert result["method"] == "Colour-based water screening"
++    assert result["total_pixels"] == 2400
++    assert result["water_pixels"] == 400
++    assert result["water_percent"] == 16.67
++    assert result["coverage_level"] == "moderate"
++    assert result["has_baseline"] is False and result["new_water_percent"] is None
++    assert result["image_size"] == {"width": 60, "height": 40}
++    assert result["filenames"] == ["scene.png"]
++    assert "not a flood forecast" in result["disclaimer"]
++    assert any("colour only" in w for w in result["warnings"])
++    # blue overlay inside the lake, nothing on the land
++    overlay = decode(result["overlay"])
++    assert overlay.getpixel((20, 20))[3] > 0 and overlay.getpixel((50, 5))[3] == 0
++    assert overlay.getpixel((20, 20))[2] > overlay.getpixel((20, 20))[0]  # blue, not red
++    assert decode(result["preview"]).size == (60, 40)
++
++
++def test_forest_and_soil_are_not_water(client):
++    result = post(client, one(png([(0, 0, 30, 40, FOREST)]))).json()["result"]
++    assert result["water_pixels"] == 0 and result["coverage_level"] == "negligible"
++
++
++@pytest.mark.parametrize("sensitivity", ["low", "medium", "high"])
++def test_sensitivity_is_accepted(client, sensitivity):
++    result = post(client, one(png([(10, 10, 30, 30, WATER)])), sensitivity=sensitivity).json()["result"]
++    assert result["sensitivity"] == sensitivity
++
++
++def test_higher_sensitivity_finds_more_pale_water(client):
++    pale = (170, 180, 200)  # low saturation, bluish
++    image = png([(0, 0, 60, 40, pale)])
++    low = post(client, one(image), sensitivity="low").json()["result"]["water_pixels"]
++    high = post(client, one(image), sensitivity="high").json()["result"]["water_pixels"]
++    assert low == 0 and high > low
++
++
++def test_speckle_is_removed(client):
++    image = Image.new("RGB", (60, 40), LAND)
++    for x, y in [(5, 5), (20, 20), (40, 30)]:
++        image.putpixel((x, y), WATER)
++    buffer = io.BytesIO()
++    image.save(buffer, format="PNG")
++    assert post(client, one(buffer.getvalue())).json()["result"]["water_pixels"] == 0
++
++
++def test_bad_sensitivity(client):
++    response = post(client, one(png([])), sensitivity="extreme")
++    assert response.status_code == 422 and "Sensitivity" in response.json()["error"]
++
++
++# --------------------------------------------------- earlier image (baseline)
++def test_new_water_is_the_flooded_area(client):
++    before = png([(0, 0, 20, 40, WATER)])  # a river strip: 800 px
++    after = png([(0, 0, 20, 40, WATER), (30, 0, 50, 20, WATER)])  # river + a flooded field: 800 + 400
++
++    files = {**one(after, "after.png"), "baseline": ("before.png", before, "image/png")}
++    result = post(client, files).json()["result"]
++
++    assert result["has_baseline"] is True
++    assert result["water_pixels"] == 1200 and result["water_percent"] == 50.0
++    assert result["baseline_water_percent"] == 33.33
++    assert result["new_water_pixels"] == 400 and result["new_water_percent"] == 16.67
++    assert result["lost_water_percent"] == 0.0
++    assert result["filenames"] == ["after.png", "before.png"]
++    overlay = decode(result["overlay"])
++    assert overlay.getpixel((10, 20))[0] < overlay.getpixel((10, 20))[2]  # old water stays blue
++    assert overlay.getpixel((30, 10))[0] > 200  # new water is red
++    assert not any("earlier image" in w for w in result["warnings"])
++
++
++def test_water_that_disappeared_is_reported(client):
++    before = png([(0, 0, 30, 40, WATER)])
++    after = png([])
++    files = {**one(after), "baseline": ("b.png", before, "image/png")}
++    result = post(client, files).json()["result"]
++    assert result["new_water_percent"] == 0.0 and result["lost_water_percent"] == 50.0
++
++
++def test_baseline_must_have_the_same_size(client):
++    files = {**one(png([])), "baseline": ("b.png", png([], size=(80, 40)), "image/png")}
++    response = post(client, files)
++    assert response.status_code == 422 and "same size" in response.json()["error"]
++
++
++# ------------------------------------------------------------- bad input
++def test_missing_image(client):
++    response = post(client, {})
++    assert response.status_code == 422 and "Upload a satellite image" in response.json()["error"]
++
++
++def test_empty_file(client):
++    response = post(client, one(b""))
++    assert response.status_code == 422 and "empty" in response.json()["error"]
++
++
++def test_not_an_image(client):
++    response = post(client, one(b"this is not a picture"))
++    assert response.status_code == 422 and "could not be read" in response.json()["error"]
++
++
++def test_unsupported_format(client):
++    buffer = io.BytesIO()
++    Image.new("RGB", (20, 20), WATER).save(buffer, format="GIF")
++    response = post(client, one(buffer.getvalue(), "a.gif"))
++    assert response.status_code == 422 and "GIF" in response.json()["error"]
++
++
++def test_too_many_pixels(client, monkeypatch):
++    monkeypatch.setattr(flood_agent, "MAX_PIXELS", 100)
++    response = post(client, one(png([])))
++    assert response.status_code == 413
++
++
++def test_upload_too_large(client, monkeypatch):
++    monkeypatch.setattr(flood_agent, "MAX_PICTURE_BYTES", 50)
++    assert post(client, one(png([]))).status_code == 413
++
++
++def test_large_pictures_get_a_smaller_preview(client, monkeypatch):
++    monkeypatch.setattr(flood_agent, "PREVIEW_SIDE", 30)
++    result = post(client, one(png([]))).json()["result"]
++    assert result["preview_size"] == {"width": 30, "height": 20}
++    assert decode(result["overlay"]).size == (30, 20)
++
++
++def test_needs_a_sign_in(anon_client):
++    assert anon_client.post(URL, files=one(png([])), data={"task": "flood_screening"}).status_code == 401
++
++
++def test_listed_in_the_status(client):
++    agents = client.get("/api/ai/status").json()["agents"]
++    entry = next(a for a in agents if a["task"] == "flood_screening")
++    assert entry["agent"] == "Flood Screening Agent" and entry["ready"] is True
++
++
++# ---------------------------------------------------------------- GeoTIFF
++try:
++    import rasterio
++    from rasterio.transform import from_origin
++except ImportError:  # the GeoTIFF tests are skipped without rasterio
++    rasterio = None
++
++needs_rasterio = pytest.mark.skipif(rasterio is None, reason="rasterio is not installed")
++
++
++def geotiff(bands, origin=(500000, 2650000)):
++    count, height, width = bands.shape
++    with rasterio.MemoryFile() as memory:
++        with memory.open(driver="GTiff", height=height, width=width, count=count, dtype="uint16",
++                         crs="EPSG:32646", transform=from_origin(origin[0], origin[1], 10, 10)) as dst:
++            dst.write(bands.astype("uint16"))
++        return memory.read()
++
++
++def sentinel(water_cols, height=40, width=60, seed=2):
++    """13 bands. Water: green >> NIR. Land: NIR >> green."""
++    rng = np.random.default_rng(seed)
++    bands = rng.integers(900, 1100, size=(13, height, width))
++    bands[7] = 3000  # NIR high on land
++    bands[2] = 1000  # green
++    for x0, x1 in water_cols:
++        bands[2, :, x0:x1] = 1800
++        bands[7, :, x0:x1] = 300
++    return bands
++
++
++@needs_rasterio
++def test_geotiff_uses_the_water_index(client):
++    tif = geotiff(sentinel([(10, 30)]))  # 20 of 60 columns = 33.33 %
++
++    result = post(client, {"image": ("s2.tif", tif, "image/tiff")}).json()["result"]
++
++    assert result["method"] == "NDWI (green / near-infrared)"
++    assert result["water_percent"] == 33.33
++    assert not any("colour only" in w for w in result["warnings"])
++    assert result["threshold"] == 0.0
++
++
++@needs_rasterio
++def test_geotiff_baseline_gives_new_water(client):
++    before = geotiff(sentinel([(0, 10)]))
++    after = geotiff(sentinel([(0, 10), (30, 40)]))
++
++    files = {"image": ("after.tif", after, "image/tiff"), "baseline": ("before.tif", before, "image/tiff")}
++    result = post(client, files).json()["result"]
++
++    assert result["new_water_percent"] == 16.67
++
++
++@needs_rasterio
++def test_geotiff_baseline_must_be_the_same_area(client):
++    a = geotiff(sentinel([(0, 10)]))
++    b = geotiff(sentinel([(0, 10)]), origin=(900000, 2650000))
++    response = post(client, {"image": ("a.tif", a, "image/tiff"), "baseline": ("b.tif", b, "image/tiff")})
++    assert response.status_code == 422 and "same area" in response.json()["error"]
++
++
++@needs_rasterio
++def test_geotiff_and_picture_cannot_be_mixed(client):
++    files = {"image": ("a.tif", geotiff(sentinel([])), "image/tiff"), "baseline": ("b.png", png([]), "image/png")}
++    response = post(client, files)
++    assert response.status_code == 422 and "same kind" in response.json()["error"]
++
++
++@needs_rasterio
++def test_geotiff_with_the_wrong_band_count(client):
++    tif = geotiff(np.full((5, 20, 20), 1000))
++    response = post(client, {"image": ("s.tif", tif, "image/tiff")})
++    assert response.status_code == 422 and "5 bands" in response.json()["error"]
++
++
++@needs_rasterio
++def test_a_plain_tiff_picture_still_works(client):
++    buffer = io.BytesIO()
++    Image.open(io.BytesIO(png([(10, 10, 30, 30, WATER)]))).save(buffer, format="TIFF")
++    result = post(client, {"image": ("plain.tif", buffer.getvalue(), "image/tiff")}).json()["result"]
++    assert result["method"] == "Colour-based water screening" and result["water_pixels"] == 400
++
++
++@needs_rasterio
++def test_corrupt_tif(client):
++    response = post(client, {"image": ("bad.tif", b"not a tiff at all", "image/tiff")})
++    assert response.status_code == 422 and "could not be read" in response.json()["error"]
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 7aac178..36c9ee1 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -928,29 +928,56 @@ function SatelliteAnalysis({ navigate }) {
+ 
+ function FloodAssessment() {
+   const [image, setImage] = useState(null);
++  const [baseline, setBaseline] = useState(null);
+   const [region, setRegion] = useState("Dhaka");
+   const [eventDate, setEventDate] = useState("");
+-  const [scenario, setScenario] = useState("inundation");
++  const [sensitivity, setSensitivity] = useState("medium");
+   const [message, setMessage] = useState("");
+-  const [prepared, setPrepared] = useState(false);
++  const [loading, setLoading] = useState(false);
++  const [result, setResult] = useState(null);
++  const [showWater, setShowWater] = useState(true);
++
++  function clear() {
++    setResult(null);
++    setMessage("");
++  }
+ 
+-  function assessFlood() {
++  async function runScreening() {
++    if (loading) return;
+     if (!image) {
+-      setMessage("Upload a satellite image before preparing the assessment.");
+-      setPrepared(false);
++      setMessage("Upload a satellite image first.");
++      setResult(null);
+       return;
+     }
++    const form = new FormData();
++    form.append("task", "flood_screening");
++    form.append("image", image);
++    if (baseline) form.append("baseline", baseline);
++    form.append("sensitivity", sensitivity);
+ 
+-    if (!region.trim()) {
+-      setMessage("Enter the affected region name.");
+-      setPrepared(false);
+-      return;
++    setLoading(true);
++    setMessage("");
++    setResult(null);
++    try {
++      const response = await fetch(`${API_URL}/api/ai/analyze`, {
++        credentials: "include",
++        method: "POST",
++        body: form,
++      });
++      const data = await response.json().catch(() => ({}));
++      if (!response.ok) {
++        notifySignedOut(response);
++        setMessage(data.error || "Unable to screen the image. Please try again.");
++        return;
++      }
++      setResult(data.result);
++    } catch {
++      setMessage(
++        "Unable to reach the GeoGuard server. Make sure the backend is running and try again."
++      );
++    } finally {
++      setLoading(false);
+     }
+-
+-    setPrepared(true);
+-    setMessage(
+-      "Assessment inputs are ready. A flood-detection model and supporting geospatial data are required to calculate real flood extent and impact."
+-    );
+   }
+ 
+   return (
+@@ -958,18 +985,18 @@ function FloodAssessment() {
+       <SectionHeading
+         eyebrow="DISASTER INTELLIGENCE / HYDROLOGICAL MONITORING"
+         title="Flood assessment"
+-        description="Prepare a flood-monitoring case with imagery, event details, and an area of interest."
+-        action={<StatusBadge type="warning">Awaiting model</StatusBadge>}
++        description="Screen a satellite image for surface water and, with an earlier image, estimate the newly flooded area."
++        action={<StatusBadge type="success">Water screening</StatusBadge>}
+       />
+ 
+       <div className="flood-intro-strip">
+         <div className="flood-intro-icon">≈</div>
+         <div>
+-          <strong>Flood monitoring workspace</strong>
++          <strong>Water screening, not a flood forecast</strong>
+           <p>
+-            Use this workflow to organise an event assessment. Flood extent,
+-            depth, severity, and population impact are not calculated until a
+-            validated model and required datasets are connected.
++            GeoGuard finds the water in the image with a water index (13-band
++            Sentinel-2 GeoTIFF) or by colour (ordinary pictures). Depth,
++            severity and population impact are not calculated.
+           </p>
+         </div>
+       </div>
+@@ -978,185 +1005,178 @@ function FloodAssessment() {
+         <div className="analysis-main-column">
+           <Panel
+             title="Assessment setup"
+-            subtitle="Define the event and provide satellite imagery"
++            subtitle="Describe the event and provide satellite imagery"
+           >
+             <WorkflowSteps
+-              steps={[
+-                "Define event",
+-                "Add imagery",
+-                "Prepare assessment",
+-                "View results",
+-              ]}
+-              active={prepared ? 2 : image ? 1 : 0}
++              steps={["Define event", "Add imagery", "Run screening", "View results"]}
++              active={result ? 3 : loading ? 2 : image ? 1 : 0}
+             />
+ 
+             <div className="form-grid-two">
+               <label className="form-field">
+-                <span>Area / region name</span>
++                <span>Area / region name (label only)</span>
+                 <input
+                   className="form-control"
+                   value={region}
+-                  onChange={(e) => {
+-                    setRegion(e.target.value);
+-                    setPrepared(false);
+-                  }}
++                  onChange={(e) => setRegion(e.target.value)}
+                   placeholder="e.g. Dhaka, Bangladesh"
+                 />
+               </label>
+ 
+               <label className="form-field">
+-                <span>Event observation date</span>
++                <span>Event observation date (label only)</span>
+                 <input
+                   className="form-control"
+                   type="date"
+                   value={eventDate}
+-                  onChange={(e) => {
+-                    setEventDate(e.target.value);
+-                    setPrepared(false);
+-                  }}
++                  onChange={(e) => setEventDate(e.target.value)}
+                 />
+               </label>
+             </div>
+ 
+-            <label className="form-field">
+-              <span>Assessment focus</span>
+-              <select
+-                className="form-control"
+-                value={scenario}
+-                onChange={(e) => setScenario(e.target.value)}
+-              >
+-                <option value="inundation">Flooded-area delineation</option>
+-                <option value="exposure">Exposure screening</option>
+-                <option value="change">Before / after water change</option>
+-              </select>
+-            </label>
+-
+             <div className="upload-section-label">
+-              <strong>Satellite input</strong>
+-              <small>Upload a scene covering the selected region</small>
++              <strong>Image during / after the event</strong>
++              <small>JPG, PNG, WEBP, TIFF or a 13-band Sentinel-2 GeoTIFF</small>
+             </div>
+-
+             <FileUpload
+-              title="Upload flood-monitoring imagery"
+-              description="JPG, JPEG, or PNG image"
+-              onFile={(file) => {
+-                setImage(file);
+-                setMessage("");
+-                setPrepared(false);
+-              }}
++              title="Upload flood imagery"
++              description="Up to 10 MB (pictures) or 150 MB (GeoTIFF)."
++              accept="image/*,.tif,.tiff"
++              onFile={(file) => { setImage(file); clear(); }}
+             />
+-
+             {image && (
+               <div className="selected-file-row">
+                 <span className="selected-file-icon">▧</span>
+                 <div>
+                   <strong>{image.name}</strong>
+-                  <small>
+-                    {(image.size / 1024 / 1024).toFixed(2)} MB · Selected input
+-                  </small>
++                  <small>{(image.size / 1024 / 1024).toFixed(2)} MB · Selected input</small>
+                 </div>
+                 <StatusBadge type="success">Added</StatusBadge>
+               </div>
+             )}
+ 
+-            <button
+-              className="primary-button full-button"
+-              onClick={assessFlood}
+-            >
+-              Prepare flood assessment <span>→</span>
+-            </button>
+-
+-            {message && (
+-              <p className={`notice-message ${prepared ? "notice-info" : ""}`}>
+-                {message}
+-              </p>
++            <div className="upload-section-label">
++              <strong>Earlier image of the same area (optional)</strong>
++              <small>Lets GeoGuard mark the water that is new. Same size and same kind of file.</small>
++            </div>
++            <FileUpload
++              title="Upload earlier image"
++              description="Taken before the event, covering exactly the same area."
++              accept="image/*,.tif,.tiff"
++              onFile={(file) => { setBaseline(file); clear(); }}
++            />
++            {baseline && (
++              <div className="selected-file-row">
++                <span className="selected-file-icon">▧</span>
++                <div>
++                  <strong>{baseline.name}</strong>
++                  <small>{(baseline.size / 1024 / 1024).toFixed(2)} MB · Earlier image</small>
++                </div>
++                <StatusBadge type="success">Added</StatusBadge>
++              </div>
+             )}
++
++            <label className="form-field">
++              <span>Sensitivity</span>
++              <select
++                className="form-control"
++                value={sensitivity}
++                onChange={(e) => { setSensitivity(e.target.value); clear(); }}
++              >
++                <option value="low">Low – only clear water</option>
++                <option value="medium">Medium</option>
++                <option value="high">High – include murky / shallow water</option>
++              </select>
++            </label>
++
++            <button className="primary-button full-button" onClick={runScreening} disabled={loading}>
++              {loading ? "Screening…" : "Run flood screening"} {!loading && <span>→</span>}
++            </button>
++            {message && <p className="notice-message">{message}</p>}
+           </Panel>
+ 
+           <Panel
+-            title="Assessment output"
+-            subtitle="Expected indicators once the flood model is connected"
++            title="Screening results"
++            subtitle={result ? `${result.method}${region.trim() ? ` · ${region.trim()}` : ""}${eventDate ? ` · ${eventDate}` : ""}` : "Run the screening to see the water in the image"}
+           >
+-            <div className="info-tile-grid three">
+-              <InfoTile
+-                label="Flood extent"
+-                value="— km²"
+-                detail="Not calculated"
+-              />
+-              <InfoTile
+-                label="Affected assets"
+-                value="—"
+-                detail="Not calculated"
+-              />
+-              <InfoTile
+-                label="Risk level"
+-                value="Pending"
+-                detail="No model output"
+-                tone="warning"
+-              />
+-            </div>
+-
+-            <div className="results-placeholder compact">
+-              <div className="results-placeholder-icon">⌁</div>
+-              <div>
+-                <strong>
+-                  {prepared
+-                    ? "Assessment prepared"
+-                    : "No flood assessment available"}
+-                </strong>
+-                <p>
+-                  {prepared
+-                    ? `Inputs for ${region} have been prepared. The system has not generated a flood map or risk score.`
+-                    : "After model integration, this area can show a flood mask, affected-area statistics, and a risk summary."}
+-                </p>
++            {result ? (
++              <>
++                <div className="info-tile-grid three">
++                  <InfoTile
++                    label="Water in the image"
++                    value={`${result.water_percent.toFixed(1)}%`}
++                    detail={result.coverage_label}
++                  />
++                  <InfoTile
++                    label="New water (likely flooded)"
++                    value={result.has_baseline ? `${result.new_water_percent.toFixed(1)}%` : "—"}
++                    detail={result.has_baseline ? `Earlier image: ${result.baseline_water_percent.toFixed(1)}% water` : "Add an earlier image"}
++                    tone={result.has_baseline ? "neutral" : "warning"}
++                  />
++                  <InfoTile
++                    label="Water that disappeared"
++                    value={result.has_baseline ? `${result.lost_water_percent.toFixed(1)}%` : "—"}
++                    detail={result.has_baseline ? "Water only in the earlier image" : "Needs an earlier image"}
++                  />
++                </div>
++                <div className="change-result-toolbar">
++                  <label className="change-toggle">
++                    <input type="checkbox" checked={showWater} onChange={(e) => setShowWater(e.target.checked)} />
++                    Show water (blue){result.has_baseline ? " and new water (red)" : ""}
++                  </label>
++                  <small>
++                    {result.water_pixels.toLocaleString()} of {result.total_pixels.toLocaleString()} pixels ·{" "}
++                    {result.image_size.width} × {result.image_size.height} px · sensitivity {result.sensitivity}
++                  </small>
++                </div>
++                <ChangeOverlayView afterUrl={result.preview} overlay={result.overlay} showChanges={showWater} />
++                {result.warnings.map((warning) => (
++                  <p className="notice-message" key={warning}>{warning}</p>
++                ))}
++                <p className="change-disclaimer">{result.disclaimer}</p>
++              </>
++            ) : (
++              <div className="results-placeholder compact">
++                <div className="results-placeholder-icon">≈</div>
++                <div>
++                  <strong>{loading ? "Screening the image…" : "No screening has been run"}</strong>
++                  <p>
++                    {loading
++                      ? "Finding the water in your image."
++                      : "Upload an image and run the screening. Add an earlier image to estimate the newly flooded area."}
++                  </p>
++                </div>
+               </div>
+-            </div>
++            )}
+           </Panel>
+         </div>
+ 
+         <aside className="analysis-side-column">
+           <Panel title="Imagery preview" subtitle="Uploaded source image">
+-            <ImagePreview
+-              file={image}
+-              label="Flood input"
+-              emptyText="No flood image yet"
+-            />
++            <ImagePreview file={image} label="Flood input" emptyText="No flood image yet" />
+           </Panel>
+ 
+-          <Panel
+-            title="Readiness checklist"
+-            subtitle="Inputs required for a reliable assessment"
+-          >
++          <Panel title="Readiness checklist" subtitle="What the screening needs">
+             <div className="checklist-list">
+-              <div className={region.trim() ? "checked" : ""}>
+-                <span>{region.trim() ? "✓" : "1"}</span>
+-                <div>
+-                  <strong>Area identified</strong>
+-                  <small>{region.trim() ? region : "Enter a region"}</small>
+-                </div>
+-              </div>
+-
+               <div className={image ? "checked" : ""}>
+-                <span>{image ? "✓" : "2"}</span>
++                <span>{image ? "✓" : "1"}</span>
+                 <div>
+                   <strong>Satellite imagery</strong>
+                   <small>{image ? "Image selected" : "Upload an image"}</small>
+                 </div>
+               </div>
+-
+-              <div className={eventDate ? "checked" : ""}>
+-                <span>{eventDate ? "✓" : "3"}</span>
++              <div className={baseline ? "checked" : ""}>
++                <span>{baseline ? "✓" : "2"}</span>
+                 <div>
+-                  <strong>Event date</strong>
+-                  <small>{eventDate || "Optional event date"}</small>
++                  <strong>Earlier image (optional)</strong>
++                  <small>{baseline ? "Added: new water can be marked" : "Needed to mark new water"}</small>
+                 </div>
+               </div>
+-
+-              <div>
+-                <span>4</span>
++              <div className={result ? "checked" : ""}>
++                <span>{result ? "✓" : "3"}</span>
+                 <div>
+-                  <strong>Flood model</strong>
+-                  <small>Backend integration required</small>
++                  <strong>Screening result</strong>
++                  <small>{result ? `${result.water_percent.toFixed(1)}% water` : "Not run yet"}</small>
+                 </div>
+               </div>
+             </div>
+@@ -1167,9 +1187,10 @@ function FloodAssessment() {
+             <div>
+               <strong>Interpret results carefully</strong>
+               <p>
+-                Satellite-based flood mapping can be affected by clouds,
+-                image timing, resolution, and built-up surfaces. Do not use
+-                placeholder values as emergency guidance.
++                Clouds, shadows, wet soil and dark surfaces can look like water,
++                and muddy flood water can be missed. A picture without a
++                near-infrared band is much less reliable than a Sentinel-2
++                GeoTIFF. Do not use this as emergency guidance.
+               </p>
+             </div>
+           </div>
+-- 
+2.43.0
+
