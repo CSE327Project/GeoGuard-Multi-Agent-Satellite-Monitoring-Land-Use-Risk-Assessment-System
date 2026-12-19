@@ -1,0 +1,100 @@
+# GeoGuard — Software Test Plan
+
+**Course:** CSE327 — Software Engineering  
+**Project:** GeoGuard — Multi-Agent Geospatial Monitoring System  
+**Testing Framework:** Pytest  
+**Programming Language:** Python  
+**Backend Framework:** FastAPI  
+
+## 1. Testing Objectives
+
+The objective of testing GeoGuard is to verify that its individual agents and multi-agent coordination system behave according to the project requirements.
+
+Testing will focus on:
+- Correct request classification and routing.
+- Satellite imagery search and metadata retrieval.
+- Satellite image land-use classification.
+- Change detection between two satellite images.
+- Input validation and error handling.
+- Communication and coordination between software components.
+- System reliability and usability.
+
+## 2. Scope of Testing
+
+The following components are included:
+
+1. Coordinator Agent
+2. Land Use Agent
+3. Satellite Data Agent
+4. Change Detection Agent
+5. Frontend and backend interaction
+
+Testing will cover functional behavior, input validation, integration, system behavior, and user acceptance.
+
+## 3. Functional Requirements
+
+| ID | Requirement |
+|---|---|
+| FR-01 | The system shall identify the user's request. |
+| FR-02 | The Coordinator shall route requests to the appropriate specialist agent. |
+| FR-03 | The Land Use Agent shall classify uploaded satellite images into supported land-use classes. |
+| FR-04 | The Satellite Data Agent shall search Sentinel-2 imagery metadata using geographic and date parameters. |
+| FR-05 | The Change Detection Agent shall compare earlier and later satellite images. |
+| FR-06 | The system shall validate uploaded files and request parameters. |
+| FR-07 | The system shall handle missing or invalid inputs appropriately. |
+| FR-08 | Each backend agent shall provide health and status information. |
+
+## 4. Non-Functional Requirements
+
+- Reliability: The system should handle invalid inputs without unexpected crashes.
+- Performance: API requests should complete within reasonable response times.
+- Usability: Users should be able to navigate the main features clearly.
+- Maintainability: Individual agents should be independently testable.
+- Scalability: The multi-agent architecture should allow additional specialist agents in the future.
+
+## 5. Testing Environment
+
+| Component | Technology |
+|---|---|
+| Operating System | Windows |
+| Programming Language | Python 3.11 |
+| Backend Framework | FastAPI |
+| Testing Framework | Pytest |
+| HTTP Testing | Requests |
+| Integration Testing | FastAPI TestClient and mocks |
+| Frontend | React and Vite |
+| AI Models | EuroSAT ResNet18 and Siamese U-Net |
+
+## 6. Testing Strategy
+
+Testing will follow the SDLC stages:
+
+1. Requirements analysis and test planning.
+2. System and software design review.
+3. Unit testing and white-box testing.
+4. Integration testing and regression testing.
+5. System testing and User Acceptance Testing.
+6. Maintenance and regression testing.
+
+## 7. Test Entry and Exit Criteria
+
+**Entry criteria:**
+- The required components are implemented.
+- Dependencies are installed.
+- Test data is available.
+- Required services are started for tests that depend on running APIs.
+
+**Exit criteria:**
+- All planned test cases have been executed.
+- Results and defects are documented.
+- Critical failures are resolved or clearly reported.
+- Test evidence is preserved.
+
+## 8. Expected Testing Outcome
+
+The current automated test suite contains 50 test executions. The latest complete execution reported:
+
+**50 passed, 0 failed, in 4.02 seconds.**
+
+Some integration tests use mocked specialist responses. Further live system and user acceptance testing will be documented separately.
+
